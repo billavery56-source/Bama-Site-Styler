@@ -106,6 +106,12 @@ const els = {
   hostnameInput: document.getElementById("hostnameInput"),
   urlInput: document.getElementById("urlInput"),
   siteSummary: document.getElementById("siteSummary"),
+  urlMatchesInput: document.getElementById("urlMatchesInput"),
+  urlMatchLineInput: document.getElementById("urlMatchLineInput"),
+  addUrlMatchBtn: document.getElementById("addUrlMatchBtn"),
+  addCurrentUrlMatchBtn: document.getElementById("addCurrentUrlMatchBtn"),
+  removeUrlMatchBtn: document.getElementById("removeUrlMatchBtn"),
+  clearUrlMatchesBtn: document.getElementById("clearUrlMatchesBtn"),
   notesInput: document.getElementById("notesInput"),
 
   codeEditorMount: document.getElementById("codeEditorMount"),
@@ -155,6 +161,7 @@ const siteData = {
   livePreview: true,
   autoApply: false,
   siteSummary: "",
+  urlMatches: "",
   cssBySection: {},
   sectionNotes: {},
   textRules: "",
@@ -214,13 +221,130 @@ function isInjectableUrl(url) {
   return /^https?:\/\//i.test(String(url || ""));
 }
 
+function normalizeMatchLine(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+
+  try {
+    const parsed = new URL(raw.includes("://") ? raw : `https://${raw}`);
+    const host = String(parsed.hostname || "").trim().toLowerCase();
+    const path = String(parsed.pathname || "").trim();
+
+    if (!host) return raw.toLowerCase();
+    if (path && path !== "/") return `${host}${path}`.replace(/\/+$/, "");
+    return host;
+  } catch {
+    return raw.toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  }
+}
+
+function normalizeUrlMatchesText(value) {
+  const seen = new Set();
+  return String(value || "")
+    .split(/\r?\n|,/)
+    .map(normalizeMatchLine)
+    .filter(Boolean)
+    .filter(item => {
+      if (seen.has(item)) return false;
+      seen.add(item);
+      return true;
+    })
+    .join("\n");
+}
+
+
+function setUrlMatchesText(value, shouldAutoApply = true) {
+  const normalized = normalizeUrlMatchesText(value);
+  siteData.urlMatches = normalized;
+  if (els.urlMatchesInput) els.urlMatchesInput.value = normalized;
+  markSiteDirty();
+  if (shouldAutoApply) scheduleAutoApply();
+}
+
+function addUrlMatchEntry(value) {
+  const entry = normalizeMatchLine(value);
+  if (!entry) return;
+
+  const current = normalizeUrlMatchesText(els.urlMatchesInput?.value || siteData.urlMatches || "");
+  const lines = current ? current.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : [];
+  if (!lines.includes(entry)) lines.push(entry);
+
+  setUrlMatchesText(lines.join("\n"));
+  if (els.urlMatchLineInput) {
+    els.urlMatchLineInput.value = "";
+    els.urlMatchLineInput.focus();
+  }
+}
+
+function removeSelectedUrlMatchLine() {
+  if (!els.urlMatchesInput) return;
+
+  const textarea = els.urlMatchesInput;
+  const text = textarea.value || "";
+  const start = textarea.selectionStart ?? 0;
+  const end = textarea.selectionEnd ?? start;
+  const lines = text.split(/\r?\n/);
+
+  let pos = 0;
+  const keep = [];
+  let removedAny = false;
+
+  for (const line of lines) {
+    const lineStart = pos;
+    const lineEnd = pos + line.length;
+    const touchesSelection = end > lineStart && start <= lineEnd;
+    const isCursorLine = start === end && start >= lineStart && start <= lineEnd;
+
+    if (touchesSelection || isCursorLine) {
+      removedAny = true;
+    } else {
+      keep.push(line);
+    }
+
+    pos = lineEnd + 1;
+  }
+
+  if (!removedAny && lines.length) keep.pop();
+  setUrlMatchesText(keep.join("\n"));
+  textarea.focus();
+}
+
+function getSiteMatchEntries() {
+  return normalizeUrlMatchesText(siteData.urlMatches)
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+}
+
+function tabMatchesEntry(tab, entry) {
+  const url = String(tab?.url || "");
+  const tabHost = safeHostname(url).toLowerCase();
+  const normalized = normalizeMatchLine(entry);
+  if (!tabHost || !normalized) return false;
+
+  if (normalized.includes("*")) {
+    const escaped = normalized.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    return new RegExp(`^${escaped}$`, "i").test(tabHost);
+  }
+
+  if (normalized.includes("/")) {
+    const normalizedUrl = url.toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+    return normalizedUrl === normalized || normalizedUrl.startsWith(`${normalized}/`);
+  }
+
+  return tabHost === normalized;
+}
+
 function isTabUsable(tab) {
   return !!(tab && tab.id && tab.url && isInjectableUrl(tab.url));
 }
 
 function isHostMatch(tab, host) {
   if (!tab || !host) return false;
-  return safeHostname(tab.url) === host;
+  const tabHost = safeHostname(tab.url).toLowerCase();
+  const mainHost = String(host || "").toLowerCase();
+  if (tabHost === mainHost) return true;
+  return getSiteMatchEntries().some(entry => tabMatchesEntry(tab, entry));
 }
 
 function updateLinkedUrlField(tab) {
@@ -250,7 +374,7 @@ async function findBestCurrentTab(host) {
   const tabs = await chrome.tabs.query({});
   return tabs.find(tab => {
     try {
-      return new URL(tab.url).hostname === host;
+      return isHostMatch(tab, host);
     } catch {
       return false;
     }
@@ -443,6 +567,7 @@ function normalizeSiteRecord(storedSite) {
     livePreview: record.livePreview !== false,
     autoApply: record.autoApply === true,
     siteSummary: record.siteSummary || "",
+    urlMatches: normalizeUrlMatchesText(record.urlMatches || record.linkedUrls || record.extraHosts || ""),
     cssBySection,
     sectionNotes,
     textRules: sanitizeLegacyCorruption(record.textRules || ""),
@@ -835,15 +960,25 @@ function renderColorSwatches() {
 
 function getJumpTags(text) {
   const tags = [];
-  const regex = /\/\*\s*\**\s*(MARK|TAG|SECTION)\s*:\s*(.*?)\s*\*\//gi;
+
+  // Accepts:
+  // /* MARK: Background */
+  // /* MARK Background */
+  // /* TAG: Something */
+  // /* SECTION Something */
+  const regex = /\/\*\s*\**\s*(MARK|TAG|SECTION)\s*:?\s*(.*?)\s*\*\//gi;
 
   let match;
 
   while ((match = regex.exec(text)) !== null) {
-    tags.push({
-      label: match[2].trim(),
-      index: match.index
-    });
+    const label = String(match[2] || "").replace(/\s+/g, " ").trim();
+
+    if (label) {
+      tags.push({
+        label,
+        index: match.index
+      });
+    }
   }
 
   return tags;
@@ -865,16 +1000,22 @@ function renderJumpTags() {
   tags.forEach(tag => {
     const btn = document.createElement("button");
     btn.className = "jump-tag-btn";
+    btn.type = "button";
     btn.textContent = tag.label;
 
-    btn.onclick = () => {
+    btn.addEventListener("click", () => {
       const doc = codeEditor.getDoc();
       const pos = doc.posFromIndex(tag.index);
 
       codeEditor.focus();
       codeEditor.setCursor(pos);
-      codeEditor.scrollIntoView(pos, 100);
-    };
+
+      // Put the clicked MARK line at the top of the CodeMirror window.
+      const lineHeight = codeEditor.defaultTextHeight() || 22;
+      const targetTop = Math.max(0, pos.line * lineHeight);
+
+      codeEditor.scrollTo(null, targetTop);
+    });
 
     list.appendChild(btn);
   });
@@ -1155,6 +1296,8 @@ function collectSiteRecord() {
   siteData.livePreview = els.livePreviewToggle.checked;
   siteData.autoApply = els.autoApplyToggle.checked;
   siteData.siteSummary = els.siteSummary.value;
+  siteData.urlMatches = normalizeUrlMatchesText(els.urlMatchesInput?.value || "");
+  if (els.urlMatchesInput) els.urlMatchesInput.value = siteData.urlMatches;
   siteData.textRules = textRulesEditor ? textRulesEditor.getValue() : siteData.textRules;
   siteData.domScript = siteScriptEditor ? siteScriptEditor.getValue() : siteData.domScript;
   siteData.scriptEnabled = !!els.scriptEnabledToggle.checked;
@@ -1175,6 +1318,7 @@ function collectSiteRecord() {
     livePreview: siteData.livePreview,
     autoApply: siteData.autoApply,
     siteSummary: siteData.siteSummary,
+    urlMatches: siteData.urlMatches,
     cssBySection,
     sectionNotes,
     textRules: siteData.textRules,
@@ -1207,6 +1351,8 @@ function buildPreviewPayload() {
   siteData.livePreview = els.livePreviewToggle.checked;
   siteData.autoApply = els.autoApplyToggle.checked;
   siteData.siteSummary = els.siteSummary.value;
+  siteData.urlMatches = normalizeUrlMatchesText(els.urlMatchesInput?.value || "");
+  if (els.urlMatchesInput) els.urlMatchesInput.value = siteData.urlMatches;
   siteData.textRules = textRulesEditor ? textRulesEditor.getValue() : siteData.textRules;
   siteData.domScript = siteScriptEditor ? siteScriptEditor.getValue() : siteData.domScript;
   siteData.scriptEnabled = !!els.scriptEnabledToggle.checked;
@@ -1597,6 +1743,7 @@ async function loadAllData() {
   siteData.livePreview = normalizedSite.livePreview;
   siteData.autoApply = normalizedSite.autoApply;
   siteData.siteSummary = normalizedSite.siteSummary;
+  siteData.urlMatches = normalizedSite.urlMatches;
   siteData.cssBySection = { ...normalizedSite.cssBySection };
   siteData.sectionNotes = { ...normalizedSite.sectionNotes };
   siteData.textRules = normalizedSite.textRules;
@@ -1626,6 +1773,7 @@ async function loadAllData() {
   els.scriptUseDollarToggle.checked = siteData.scriptUseDollar;
   els.scriptWatchDomToggle.checked = siteData.scriptWatchDom;
   els.siteSummary.value = siteData.siteSummary;
+  if (els.urlMatchesInput) els.urlMatchesInput.value = siteData.urlMatches || "";
   els.notesInput.value = siteData.notes;
 
   if (textRulesEditor) {
@@ -1693,6 +1841,7 @@ async function clearSiteData() {
   siteData.livePreview = true;
   siteData.autoApply = false;
   siteData.siteSummary = "";
+  siteData.urlMatches = "";
   siteData.textRules = "";
   siteData.domScript = "";
   siteData.scriptEnabled = false;
@@ -1716,6 +1865,7 @@ async function clearSiteData() {
   els.scriptUseDollarToggle.checked = siteData.scriptUseDollar;
   els.scriptWatchDomToggle.checked = siteData.scriptWatchDom;
   els.siteSummary.value = "";
+  if (els.urlMatchesInput) els.urlMatchesInput.value = "";
   els.notesInput.value = "";
 
   if (textRulesEditor) {
@@ -1990,6 +2140,43 @@ function bindEvents() {
     siteData.siteSummary = els.siteSummary.value;
     markSiteDirty();
     scheduleAutoApply();
+  });
+
+  if (els.urlMatchesInput) {
+    els.urlMatchesInput.readOnly = false;
+    els.urlMatchesInput.disabled = false;
+  }
+
+  els.urlMatchesInput?.addEventListener("input", () => {
+    siteData.urlMatches = els.urlMatchesInput.value;
+    markSiteDirty();
+    scheduleAutoApply();
+  });
+
+  els.urlMatchesInput?.addEventListener("blur", () => {
+    setUrlMatchesText(els.urlMatchesInput.value, false);
+  });
+
+  els.addUrlMatchBtn?.addEventListener("click", () => {
+    addUrlMatchEntry(els.urlMatchLineInput?.value || "");
+  });
+
+  els.urlMatchLineInput?.addEventListener("keydown", e => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    addUrlMatchEntry(els.urlMatchLineInput.value);
+  });
+
+  els.addCurrentUrlMatchBtn?.addEventListener("click", async () => {
+    const tab = await getActiveTab();
+    addUrlMatchEntry(tab?.url || tab?.pendingUrl || "");
+  });
+
+  els.removeUrlMatchBtn?.addEventListener("click", removeSelectedUrlMatchLine);
+
+  els.clearUrlMatchesBtn?.addEventListener("click", () => {
+    setUrlMatchesText("");
+    if (els.urlMatchLineInput) els.urlMatchLineInput.value = "";
   });
 
   els.notesInput.addEventListener("input", () => {

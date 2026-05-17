@@ -44,7 +44,8 @@
   let applyTimer = null;
   let isDead = false;
 
-  const host = location.hostname;
+  const host = location.hostname.toLowerCase();
+  const pageUrl = location.href.toLowerCase();
 
   let previewCssText = "";
   let previewTextRulesText = "";
@@ -83,6 +84,68 @@
     } catch {
       return false;
     }
+  }
+
+
+  function normalizeMatchLine(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+
+    try {
+      const parsed = new URL(raw.includes("://") ? raw : `https://${raw}`);
+      const parsedHost = String(parsed.hostname || "").trim().toLowerCase();
+      const parsedPath = String(parsed.pathname || "").trim();
+
+      if (!parsedHost) return raw.toLowerCase();
+      if (parsedPath && parsedPath !== "/") return `${parsedHost}${parsedPath}`.replace(/\/+$/, "");
+      return parsedHost;
+    } catch {
+      return raw.toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+    }
+  }
+
+  function getUrlMatchEntries(siteData) {
+    return String(siteData?.urlMatches || siteData?.linkedUrls || siteData?.extraHosts || "")
+      .split(/\r?\n|,/)
+      .map(normalizeMatchLine)
+      .filter(Boolean);
+  }
+
+  function wildcardToRegExp(pattern) {
+    const escaped = String(pattern || "").replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    return new RegExp(`^${escaped}$`, "i");
+  }
+
+  function entryMatchesCurrentPage(entry) {
+    const normalized = normalizeMatchLine(entry);
+    if (!normalized) return false;
+
+    if (normalized.includes("*")) {
+      return wildcardToRegExp(normalized).test(host);
+    }
+
+    if (normalized.includes("/")) {
+      const normalizedPage = pageUrl.replace(/^https?:\/\//, "").replace(/\/+$/, "");
+      return normalizedPage === normalized || normalizedPage.startsWith(`${normalized}/`);
+    }
+
+    return host === normalized;
+  }
+
+  function findMatchingSiteData(allSites) {
+    if (!allSites || typeof allSites !== "object") return null;
+
+    if (allSites[host]) return allSites[host];
+
+    for (const [savedHost, siteData] of Object.entries(allSites)) {
+      const normalizedSavedHost = normalizeMatchLine(savedHost);
+      if (host === normalizedSavedHost) return siteData;
+
+      const entries = getUrlMatchEntries(siteData);
+      if (entries.some(entryMatchesCurrentPage)) return siteData;
+    }
+
+    return null;
   }
 
   function ensureRootClass() {
@@ -326,7 +389,7 @@
     try {
       const result = await chrome.storage.local.get([SITE_STORAGE_KEY, GLOBAL_LAYOUT_KEY]);
       const allSites = result[SITE_STORAGE_KEY] || {};
-      const siteData = allSites[host] || null;
+      const siteData = findMatchingSiteData(allSites);
       const layout = result[GLOBAL_LAYOUT_KEY] || null;
       return { siteData, layout };
     } catch (err) {
