@@ -1,4 +1,9 @@
 (() => {
+  if (window.__BAMA_SITE_STYLER_CONTENT_LOADED__) {
+    return;
+  }
+  window.__BAMA_SITE_STYLER_CONTENT_LOADED__ = true;
+
   function shouldSkipPage() {
     try {
       const protocol = String(location.protocol || "").toLowerCase();
@@ -56,6 +61,8 @@
 
   let savedRuntime = null;
   let previewRuntime = null;
+  let bamaChaturbateRuntime = null;
+  let bamaFacebookRuntime = null;
 
   function isContextDeadError(err) {
     const msg = String(err?.message || err || "").toLowerCase();
@@ -74,8 +81,12 @@
 
     cleanupRuntime(savedRuntime);
     cleanupRuntime(previewRuntime);
+    cleanupRuntime(bamaChaturbateRuntime);
+    cleanupRuntime(bamaFacebookRuntime);
     savedRuntime = null;
     previewRuntime = null;
+    bamaChaturbateRuntime = null;
+    bamaFacebookRuntime = null;
   }
 
   function contextAlive() {
@@ -279,29 +290,7 @@
   }
 
   function scopeCss(css) {
-    if (!css || !css.trim()) return "";
-
-    const rootPrefix = `html.${ROOT_CLASS}`;
-
-    return css.replace(/(^|})\s*([^@{}][^{]*)\{/g, (match, sep, selectorGroup) => {
-      const selectors = selectorGroup
-        .split(",")
-        .map(s => s.trim())
-        .filter(Boolean)
-        .map(s => {
-          if (
-            s.startsWith(rootPrefix) ||
-            s.startsWith("html.chrome-devtools") ||
-            s.startsWith("html.devtools")
-          ) {
-            return s;
-          }
-          return `${rootPrefix} ${s}`;
-        })
-        .join(", ");
-
-      return `${sep}\n${selectors} {`;
-    });
+    return String(css || "");
   }
 
   function buildSavedCss(layout, siteData, rules) {
@@ -629,6 +618,10 @@
     cleanupRuntime(runtime);
     if (!source || !String(source).trim()) return runtime;
 
+    if (runDeclarativeStyleBlocks(source, runtime)) {
+      return runtime;
+    }
+
     const api = buildScriptApi(runtime);
     const $ = options.useDollar !== false ? api.$ : undefined;
     const $$ = api.$$;
@@ -659,6 +652,32 @@
     }
 
     return runtime;
+  }
+
+  function runDeclarativeStyleBlocks(source, runtime) {
+    const raw = String(source || "");
+    const blockPattern = /\/\*\s*BSS_STYLE_ID:\s*([^*]+?)\s*\*\/\s*\/\*\s*BSS_STYLE_START\s*\*\/([\s\S]*?)\/\*\s*BSS_STYLE_END\s*\*\//g;
+    let matched = false;
+    let match;
+
+    while ((match = blockPattern.exec(raw))) {
+      matched = true;
+      const rawId = match[1].trim() || "site-script-style";
+      const css = match[2].trim();
+      const styleId = `bama-site-script-${cssEscapeSafe(rawId)}`;
+      let style = document.getElementById(styleId);
+
+      if (!style) {
+        style = document.createElement("style");
+        style.id = styleId;
+        (document.head || document.documentElement).appendChild(style);
+        runtime.cleanups.push(() => style.remove());
+      }
+
+      style.textContent = css;
+    }
+
+    return matched;
   }
 
   function getSavedScriptConfig(siteData) {
@@ -699,6 +718,466 @@
     if (previewRules.length) {
       applyTextRules(previewRules, PREVIEW_RULE_ATTR);
     }
+  }
+
+  function applyBamaFacebookHelpers() {
+    cleanupRuntime(bamaFacebookRuntime);
+    bamaFacebookRuntime = null;
+
+    return;
+
+    if (window.top !== window) return;
+    if (!/(\.|^)facebook\.com$/i.test(host)) return;
+
+    bamaFacebookRuntime = makeRuntime("bama-facebook");
+
+    const HIDDEN_ATTR = "data-bama-facebook-ad-hidden";
+    const TEXT_MARKER_PATTERN =
+      /\b(ad|ads|sponsored|advertisement|paid partnership|suggested for you|suggested post|why am i seeing this|shop now|learn more|sign up|download|install|buy now)\b/i;
+    const ATTR_MARKER_PATTERN =
+      /sponsored|advertisement|adsmanager|\/ads\/|ad_id=|campaign_id=|utm_/i;
+    const CTA_PATTERN = /\b(shop now|learn more|sign up|download|install|buy now|get offer|order now|subscribe)\b/i;
+    const AD_STYLE_PATTERN = /\b(ad|ads|sponsored|paid partnership|advertisement)\b/i;
+
+    function cleanText(value) {
+      return String(value || "")
+        .replace(/[\u200B-\u200D\uFEFF]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+
+    function isVisible(el) {
+      if (!(el instanceof HTMLElement)) return false;
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return (
+        style.display !== "none" &&
+        style.visibility !== "hidden" &&
+        Number(style.opacity) !== 0 &&
+        rect.width > 0 &&
+        rect.height > 0
+      );
+    }
+
+    function visibleText(root) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          const parent = node.parentElement;
+          if (!parent || !isVisible(parent)) return NodeFilter.FILTER_REJECT;
+          return cleanText(node.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+        }
+      });
+
+      const parts = [];
+      while (walker.nextNode()) parts.push(walker.currentNode.nodeValue);
+      return cleanText(parts.join(" "));
+    }
+
+    function attributeText(root) {
+      const parts = [];
+      root.querySelectorAll("[aria-label], [title], [href], [data-pagelet], [data-testid]").forEach((el) => {
+        parts.push(
+          el.getAttribute("aria-label"),
+          el.getAttribute("title"),
+          el.getAttribute("href"),
+          el.getAttribute("data-pagelet"),
+          el.getAttribute("data-testid")
+        );
+      });
+      return cleanText(parts.join(" "));
+    }
+
+    function hasExternalDestination(root) {
+      return Array.from(root.querySelectorAll("a[href]")).some((link) => {
+        try {
+          const url = new URL(link.href, location.href);
+          if (/(\.|^)facebook\.com$/i.test(url.hostname)) return false;
+          if (/(\.|^)fbcdn\.net$/i.test(url.hostname)) return false;
+          if (/(\.|^)fbsbx\.com$/i.test(url.hostname)) return false;
+          return /^https?:$/i.test(url.protocol);
+        } catch {
+          return false;
+        }
+      });
+    }
+
+    function shouldHideCard(card) {
+      const text = visibleText(card);
+      const attrs = attributeText(card);
+
+      if (AD_STYLE_PATTERN.test(text) || ATTR_MARKER_PATTERN.test(attrs)) return true;
+
+      return false;
+    }
+
+    function looksLikeAdMarker(value) {
+      const raw = cleanText(value).toLowerCase();
+      const lettersOnly = raw.replace(/[^a-z]/g, "");
+      return /^(ad|sponsored)(\b|[^a-z])/i.test(raw) || lettersOnly === "ad" || lettersOnly === "sponsored";
+    }
+
+    function findBoundedCardFromMarker(node) {
+      let current = node?.parentElement || null;
+      let best = null;
+      const main = document.querySelector('div[role="main"]');
+      const mainWidth = main?.getBoundingClientRect?.().width || window.innerWidth;
+
+      for (let depth = 0; current && current !== main && depth < 18; depth += 1) {
+        const rect = current.getBoundingClientRect();
+
+        if (
+          rect.width >= 360 &&
+          rect.width <= mainWidth + 80 &&
+          rect.height >= 140 &&
+          rect.height <= Math.max(window.innerHeight * 1.45, 1400)
+        ) {
+          best = current;
+        }
+
+        current = current.parentElement;
+      }
+
+      return best;
+    }
+
+    function hideStandaloneAdMarkers() {
+      const main = document.querySelector('div[role="main"]');
+      if (!main) return;
+
+      const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          const text = cleanText(node.nodeValue);
+          if (!looksLikeAdMarker(text)) return NodeFilter.FILTER_REJECT;
+          const parent = node.parentElement;
+          if (!parent || !isVisible(parent)) return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_ACCEPT;
+        }
+      });
+
+      const markerNodes = [];
+      while (markerNodes.length < 20) {
+        const node = walker.nextNode();
+        if (!node) break;
+        markerNodes.push(node);
+      }
+
+      markerNodes.forEach((node) => {
+        const card = findBoundedCardFromMarker(node);
+        if (card) hideCard(card);
+      });
+
+      main.querySelectorAll("span, div, a").forEach((el) => {
+        if (!(el instanceof HTMLElement) || !isVisible(el)) return;
+
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 160 || rect.height > 80) return;
+
+        const text = cleanText(visibleText(el) || el.textContent);
+        if (!looksLikeAdMarker(text)) return;
+
+        const card = findBoundedCardFromMarker(el);
+        if (card) hideCard(card);
+      });
+
+    }
+
+    function hideCard(card) {
+      if (!(card instanceof HTMLElement) || card.getAttribute(HIDDEN_ATTR) === "true") return;
+      if (
+        !card.matches('[role="article"], div[data-pagelet*="FeedUnit"], div[role="complementary"] > div') &&
+        !card.closest('div[role="main"]')
+      ) {
+        return;
+      }
+      card.setAttribute(HIDDEN_ATTR, "true");
+      card.style.setProperty("display", "none", "important");
+      card.style.setProperty("visibility", "hidden", "important");
+      card.style.setProperty("height", "0", "important");
+      card.style.setProperty("min-height", "0", "important");
+      card.style.setProperty("overflow", "hidden", "important");
+      card.style.setProperty("margin", "0", "important");
+      card.style.setProperty("padding", "0", "important");
+    }
+
+    function scan() {
+      document
+        .querySelectorAll(
+          [
+            'div[role="feed"] [role="article"]',
+            'div[role="main"] [role="article"]',
+            'div[data-pagelet*="FeedUnit"]',
+            'div[role="complementary"] > div:has(a[href])'
+          ].join(",")
+        )
+        .forEach((candidate) => {
+          if (!(candidate instanceof HTMLElement)) return;
+          const card =
+            candidate.closest('[role="article"]') ||
+            candidate.closest('div[data-pagelet*="FeedUnit"]') ||
+            candidate;
+
+          if (!shouldHideCard(card)) return;
+          hideCard(card);
+        });
+
+      hideStandaloneAdMarkers();
+    }
+
+    let scanTimer = 0;
+    function scheduleScan() {
+      if (scanTimer) return;
+      scanTimer = setTimeout(() => {
+        scanTimer = 0;
+        requestAnimationFrame(scan);
+      }, 250);
+    }
+
+    const obs = new MutationObserver(scheduleScan);
+    obs.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      characterData: true,
+      attributeFilter: ["aria-label", "title", "href", "style", "class"]
+    });
+
+    const interval = setInterval(scan, 1500);
+    bamaFacebookRuntime.cleanups.push(() => {
+      clearTimeout(scanTimer);
+      clearInterval(interval);
+      obs.disconnect();
+    });
+
+    scan();
+    console.log("[Bama Site Styler] Facebook ad cleaner active");
+  }
+
+  function applyBamaChaturbateHelpers(siteData) {
+    cleanupRuntime(bamaChaturbateRuntime);
+    bamaChaturbateRuntime = null;
+
+    return;
+
+    if (window.top !== window) return;
+    if (!/(\.|^)chaturbate\.com$/i.test(host)) return;
+    if (!siteData || siteData.enabled === false) return;
+
+    bamaChaturbateRuntime = makeRuntime("bama-chaturbate");
+
+    const autoIgnoreKeywords = [
+      "ebony",
+      "gaming",
+      "nonnude",
+      "nonude",
+      "nude in prvt",
+      "private",
+      "pvt",
+      "smoking",
+      "ticket",
+    ];
+    const AUTO_IGNORE_CHECKED_ATTR = "data-bama-auto-ignore-checked";
+
+    const keywordPattern = new RegExp(
+      `(${autoIgnoreKeywords
+        .filter(Boolean)
+        .map((keyword) => String(keyword).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+        .sort((a, b) => b.length - a.length)
+        .join("|")})`,
+      "gi"
+    );
+
+    function textMatchesAutoIgnore(text) {
+      const normalized = String(text || "").toLowerCase();
+      return autoIgnoreKeywords.some((keyword) => normalized.includes(String(keyword).toLowerCase()));
+    }
+
+    function getCardText(card) {
+      return [
+        card.querySelector(".RoomCardSubject")?.textContent,
+        card.querySelector(".roomCardSubject")?.textContent,
+        card.querySelector(".bama-mc-card-subject")?.textContent,
+        card.querySelector('[data-testid="room-card-subject"]')?.textContent,
+        card.querySelector("[title]")?.getAttribute("title"),
+        card.textContent
+      ].filter(Boolean).join(" ");
+    }
+
+    function getMatchedKeywords(text) {
+      const normalized = String(text || "").toLowerCase();
+      return autoIgnoreKeywords.filter((keyword) => normalized.includes(String(keyword).toLowerCase()));
+    }
+
+    function highlightKeywordsInElement(root) {
+      if (!root || root.nodeType !== Node.ELEMENT_NODE) return;
+
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          if (!node.nodeValue || !keywordPattern.test(node.nodeValue)) {
+            keywordPattern.lastIndex = 0;
+            return NodeFilter.FILTER_REJECT;
+          }
+
+          keywordPattern.lastIndex = 0;
+
+          const parent = node.parentElement;
+          if (!parent) return NodeFilter.FILTER_REJECT;
+          if (parent.closest(".bama-auto-ignore-keyword")) return NodeFilter.FILTER_REJECT;
+          if (/^(script|style|textarea|input)$/i.test(parent.tagName)) return NodeFilter.FILTER_REJECT;
+
+          return NodeFilter.FILTER_ACCEPT;
+        }
+      });
+
+      const textNodes = [];
+      while (textNodes.length < 80) {
+        const node = walker.nextNode();
+        if (!node) break;
+        textNodes.push(node);
+      }
+
+      textNodes.forEach((node) => {
+        const frag = document.createDocumentFragment();
+        const text = node.nodeValue;
+        let lastIndex = 0;
+
+        text.replace(keywordPattern, (match, _keyword, index) => {
+          if (index > lastIndex) {
+            frag.appendChild(document.createTextNode(text.slice(lastIndex, index)));
+          }
+
+          const mark = document.createElement("span");
+          mark.className = "bama-auto-ignore-keyword";
+          mark.textContent = match;
+          mark.style.setProperty("color", "#f00", "important");
+          mark.style.setProperty("font-weight", "700", "important");
+          mark.style.setProperty("text-shadow", "0 0 4px rgba(255, 0, 0, 0.75)", "important");
+          frag.appendChild(mark);
+
+          lastIndex = index + match.length;
+          return match;
+        });
+
+        keywordPattern.lastIndex = 0;
+
+        if (lastIndex < text.length) {
+          frag.appendChild(document.createTextNode(text.slice(lastIndex)));
+        }
+
+        node.parentNode?.replaceChild(frag, node);
+      });
+    }
+
+    function highlightCardKeywords(card) {
+      [
+        ".RoomCardSubject",
+        ".roomCardSubject",
+        ".bama-mc-card-subject",
+        '[data-testid="room-card-subject"]',
+        "[data-saved-subject]",
+        "[title]"
+      ].forEach((selector) => {
+        card.querySelectorAll(selector).forEach(highlightKeywordsInElement);
+      });
+    }
+
+    function paintStar(star) {
+      const svg = star.matches?.("svg") ? star : star.querySelector?.("svg");
+
+      star.style.setProperty("opacity", "1", "important");
+
+      if (svg) {
+        svg.style.setProperty(
+          "filter",
+          "drop-shadow(0 0 4px #f00) drop-shadow(0 0 8px #f00)",
+          "important"
+        );
+
+        svg.querySelectorAll("*").forEach((el) => {
+          el.setAttribute("fill", "#f00");
+          el.setAttribute("stroke", "#f00");
+          el.setAttribute("opacity", "1");
+          el.style.setProperty("fill", "#f00", "important");
+          el.style.setProperty("stroke", "#f00", "important");
+          el.style.setProperty("opacity", "1", "important");
+        });
+
+        return;
+      }
+
+      star.style.setProperty(
+        "filter",
+        "brightness(0) saturate(100%) invert(9%) sepia(100%) saturate(10000%) hue-rotate(0deg) brightness(260%) contrast(180%) drop-shadow(0 0 4px #f00) drop-shadow(0 0 8px #f00)",
+        "important"
+      );
+    }
+
+    function autoIgnoreByDescription() {
+      document.querySelectorAll('li[data-testid="room-card"], [data-testid="room-card"]').forEach((card) => {
+        if (card.getAttribute(AUTO_IGNORE_CHECKED_ATTR) === "true") return;
+        card.setAttribute(AUTO_IGNORE_CHECKED_ATTR, "true");
+
+        const text = getCardText(card);
+        const matchedKeywords = getMatchedKeywords(text);
+        if (!matchedKeywords.length) return;
+
+        card.setAttribute("data-bama-auto-ignored", "true");
+        card.setAttribute("data-bama-auto-ignore-keywords", matchedKeywords.join(","));
+        highlightCardKeywords(card);
+
+        const ignoredTarget =
+          card.querySelector("[data-perm-state]") ||
+          card.querySelector("a[data-room]") ||
+          card;
+
+        ignoredTarget.setAttribute("data-perm-state", "ignored");
+      });
+    }
+
+    function paintIgnoredFollowStars() {
+      document.querySelectorAll('[data-perm-state="ignored"]').forEach((ignoredEl) => {
+        const card = ignoredEl.closest(
+          'li[data-testid="room-card"], [data-testid="room-card"], li[class*="roomCard"], li[class*="RoomCard"]'
+        );
+
+        if (!card) return;
+
+        card
+          .querySelectorAll('[data-testid="follow-star"], .follow_star, [class*="followStar"], [class*="follow_star"]')
+          .forEach(paintStar);
+      });
+    }
+
+    function run() {
+      autoIgnoreByDescription();
+      paintIgnoredFollowStars();
+    }
+
+    let runTimer = 0;
+    function scheduleRun() {
+      if (runTimer) return;
+
+      runTimer = setTimeout(() => {
+        runTimer = 0;
+        requestAnimationFrame(run);
+      }, 250);
+    }
+
+    const obs = new MutationObserver(scheduleRun);
+
+    obs.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["data-perm-state"]
+    });
+
+    bamaChaturbateRuntime.cleanups.push(() => {
+      clearTimeout(runTimer);
+      obs.disconnect();
+    });
+    run();
+
+    console.log("[Bama Site Styler] Chaturbate ignored-star helper active", autoIgnoreKeywords);
   }
 
   function applySavedScript(siteData) {
@@ -749,7 +1228,9 @@
       const layout = data?.layout || null;
 
       applySavedLayer(siteData, layout);
-applyPreviewLayer();
+      applyBamaFacebookHelpers();
+      applyBamaChaturbateHelpers(siteData);
+      applyPreviewLayer();
 
 if (rerunScripts) {
   applySavedScript(siteData);
@@ -775,21 +1256,6 @@ if (rerunScripts) {
   if (isDead || !document.documentElement) return;
 
   if (observer) observer.disconnect();
-
-  observer = new MutationObserver(() => {
-    if (isDead) return;
-
-    // Only re-run text rules / style application when preview script is active.
-    // Otherwise leave the page alone so DevTools can inspect normally.
-    if (previewScriptEnabled || previewTextRulesText.trim()) {
-      scheduleApply(150, false);
-    }
-  });
-
-  observer.observe(document.documentElement, {
-    childList: true,
-    subtree: true
-  });
 }
 
   try {

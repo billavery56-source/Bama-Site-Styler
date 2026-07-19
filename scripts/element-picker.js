@@ -1,6 +1,9 @@
 (() => {
+  if (window.__BAMA_SITE_STYLER_PICKER_LOADED__) {
+    return;
+  }
+  window.__BAMA_SITE_STYLER_PICKER_LOADED__ = true;
 
-  (() => {
   function shouldSkipPage() {
     try {
       const protocol = String(location.protocol || "").toLowerCase();
@@ -31,9 +34,6 @@
   if (shouldSkipPage()) {
     return;
   }
-
-  // ...rest of your original element-picker.js stays below...
-})();
 
   const OVERLAY_ID = "bss-picker-overlay";
   const LABEL_ID = "bss-picker-label";

@@ -217,8 +217,27 @@ function safeHostname(url) {
   }
 }
 
+const RESTRICTED_WEB_HOSTS = new Set([
+  "chrome.google.com",
+  "chromewebstore.google.com"
+]);
+
+function isRestrictedWebHost(url) {
+  const host = safeHostname(url).toLowerCase();
+  return RESTRICTED_WEB_HOSTS.has(host);
+}
+
 function isInjectableUrl(url) {
-  return /^https?:\/\//i.test(String(url || ""));
+  return /^https?:\/\//i.test(String(url || "")) && !isRestrictedWebHost(url);
+}
+
+function isExpectedInjectionBlock(err) {
+  const msg = String(err?.message || err || "").toLowerCase();
+  return (
+    msg.includes("extensions gallery cannot be scripted") ||
+    msg.includes("cannot access contents of url") ||
+    msg.includes("cannot be scripted")
+  );
 }
 
 function normalizeMatchLine(value) {
@@ -1393,11 +1412,39 @@ async function ensureContentScript(tabId) {
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
-      files: [CONTENT_SCRIPT_FILE, ELEMENT_PICKER_SCRIPT_FILE]
+      files: [CONTENT_SCRIPT_FILE]
     });
     return true;
   } catch (err) {
+    if (isExpectedInjectionBlock(err)) {
+      return false;
+    }
+
     console.warn("BSS injection skipped:", err?.message || err);
+    return false;
+  }
+}
+
+async function ensureElementPicker(tabId) {
+  if (!tabId) return false;
+
+  if (!chrome?.scripting?.executeScript) {
+    console.warn("BSS picker injection skipped: chrome.scripting.executeScript is unavailable.");
+    return false;
+  }
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: [ELEMENT_PICKER_SCRIPT_FILE]
+    });
+    return true;
+  } catch (err) {
+    if (isExpectedInjectionBlock(err)) {
+      return false;
+    }
+
+    console.warn("BSS picker injection skipped:", err?.message || err);
     return false;
   }
 }
@@ -1417,6 +1464,7 @@ async function sendMessageToLinkedTab(message) {
 
   linkedTabId = tab.id;
   updateLinkedUrlField(tab);
+  await ensureContentScript(tab.id);
 
   try {
     return await chrome.tabs.sendMessage(tab.id, message);
@@ -1427,6 +1475,12 @@ async function sendMessageToLinkedTab(message) {
       msg.includes("Receiving end does not exist") ||
       msg.includes("Could not establish connection")
     ) {
+      if (await ensureContentScript(tab.id)) {
+        try {
+          return await chrome.tabs.sendMessage(tab.id, message);
+        } catch {}
+      }
+
       return null;
     }
 
@@ -1524,7 +1578,21 @@ async function startElementPicker() {
     return;
   }
 
-  const response = await sendMessageToLinkedTab({ type: "BSS_START_PICKER" });
+  const tab = await resolveLinkedTab();
+  if (!tab?.id || !isInjectableUrl(tab.url)) {
+    setStatus("Could not start picker on this tab.");
+    return;
+  }
+
+  linkedTabId = tab.id;
+  updateLinkedUrlField(tab);
+
+  if (!(await ensureContentScript(tab.id)) || !(await ensureElementPicker(tab.id))) {
+    setStatus("Could not start picker on this tab.");
+    return;
+  }
+
+  const response = await chrome.tabs.sendMessage(tab.id, { type: "BSS_START_PICKER" }).catch(() => null);
 
   if (response?.ok) {
     isPickingElement = true;
@@ -1827,6 +1895,7 @@ async function saveSiteData(showStatus = true) {
   updateSaveSiteButtonState();
 
   if (showStatus) setStatus("This site saved.");
+  await reapplyToPage(false);
 }
 
 async function clearSiteData() {
