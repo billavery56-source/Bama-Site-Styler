@@ -1,12 +1,8 @@
-(() => {
-  if (window.__BAMA_SITE_STYLER_CONTENT_LOADED__) {
-    return;
-  }
-  window.__BAMA_SITE_STYLER_CONTENT_LOADED__ = true;
-
+﻿(() => {
   function shouldSkipPage() {
     try {
       const protocol = String(location.protocol || "").toLowerCase();
+      const hostname = String(location.hostname || "").toLowerCase();
       const href = String(location.href || "").toLowerCase();
 
       const blockedProtocols = new Set([
@@ -22,6 +18,7 @@
 
       if (blockedProtocols.has(protocol)) return true;
       if (href.startsWith("chrome-devtools://")) return true;
+      if (hostname === "devtools") return true;
       if (!(document instanceof HTMLDocument)) return true;
       if (!document.documentElement) return true;
 
@@ -43,14 +40,13 @@
 
   const SAVED_RULE_ATTR = "data-bss-rules";
   const PREVIEW_RULE_ATTR = "data-bss-preview-rules";
-  const ROOT_CLASS = "bama-styler-active";
+  const ROOT_SCOPE_CLASS = "bama-styler-active";
 
   let observer = null;
   let applyTimer = null;
   let isDead = false;
 
-  const host = location.hostname.toLowerCase();
-  const pageUrl = location.href.toLowerCase();
+  const host = location.hostname;
 
   let previewCssText = "";
   let previewTextRulesText = "";
@@ -61,8 +57,382 @@
 
   let savedRuntime = null;
   let previewRuntime = null;
-  let bamaChaturbateRuntime = null;
-  let bamaFacebookRuntime = null;
+
+  /* =========================================================
+     DEVTOOLS HOLD HELPER - V2
+     ---------------------------------------------------------
+     Dynamic tooltips often disappear BEFORE the pointer reaches
+     DevTools. V2 remembers visible transient UI continuously,
+     queues recently-removed UI, and restores it when the pointer
+     leaves the page / the page loses focus.
+
+     No debugger pause is used. Held copies stay until Escape,
+     reload, or a newer held transient replaces them.
+     ========================================================= */
+
+  const DEVTOOLS_HOLD_ATTR = "data-bss-devtools-held";
+  const DEVTOOLS_RECENT_VISIBLE_MS = 2500;
+  const DEVTOOLS_PENDING_MS = 1800;
+  const DEVTOOLS_HOLD_ARM_MS = 10000;
+  const DEVTOOLS_SCAN_THROTTLE_MS = 80;
+
+  const DEVTOOLS_TRANSIENT_SELECTOR = [
+    '#mouse-over-popover',
+    '[role="tooltip"]',
+    '[role="menu"]',
+    '[role="listbox"]',
+    '[role="dialog"]',
+    '[aria-modal="true"]',
+    '[data-popper-placement]',
+    '[data-radix-popper-content-wrapper]',
+    '[data-floating-ui-portal]',
+    '[id*="tooltip" i]',
+    '[id*="popover" i]',
+    '[id*="popper" i]',
+    '[id*="mouse-over" i]',
+    '[class*="tooltip" i]',
+    '[class*="popover" i]',
+    '[class*="popper" i]',
+    '[class*="dropdown-menu" i]',
+    '[class*="dropdown-content" i]',
+    '.MuiPopover-root',
+    '.MuiPopper-root'
+  ].join(',');
+
+  let devtoolsHoldStarted = false;
+  let devtoolsHoldArmedUntil = 0;
+  let devtoolsLastScanAt = 0;
+
+  const devtoolsRecentVisible = new WeakMap();
+  const devtoolsPendingRemoved = new Set();
+  const devtoolsHeldClones = new Set();
+
+  function isVisibleForDevToolsHold(el) {
+    if (!(el instanceof Element)) return false;
+    if (el.closest?.(`[${DEVTOOLS_HOLD_ATTR}]`)) return false;
+
+    try {
+      const style = getComputedStyle(el);
+      if (style.display === 'none') return false;
+      if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+      if (Number(style.opacity || 1) === 0) return false;
+
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  function markVisibleTransient(el, now = Date.now()) {
+    if (!(el instanceof Element)) return;
+    if (!isVisibleForDevToolsHold(el)) return;
+
+    try {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      devtoolsRecentVisible.set(el, {
+        seenAt: now,
+        rect: {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height
+        },
+        display: style.display && style.display !== 'none' ? style.display : 'block',
+        visibility: style.visibility && style.visibility !== 'hidden' ? style.visibility : 'visible',
+        opacity: style.opacity && style.opacity !== '0' ? style.opacity : '1'
+      });
+    } catch {
+      devtoolsRecentVisible.set(el, {
+        seenAt: now,
+        rect: null,
+        display: 'block',
+        visibility: 'visible',
+        opacity: '1'
+      });
+    }
+  }
+
+  function rememberVisibleTransientNodes(force = false) {
+    const now = Date.now();
+    if (!force && now - devtoolsLastScanAt < DEVTOOLS_SCAN_THROTTLE_MS) return;
+    devtoolsLastScanAt = now;
+
+    let nodes = [];
+    try {
+      nodes = Array.from(document.querySelectorAll(DEVTOOLS_TRANSIENT_SELECTOR));
+    } catch {
+      return;
+    }
+
+    for (const el of nodes) {
+      markVisibleTransient(el, now);
+    }
+  }
+
+  function clearDevToolsHeldClones() {
+    for (const clone of Array.from(devtoolsHeldClones)) {
+      try {
+        clone.remove();
+      } catch {
+        // ignore
+      }
+    }
+    devtoolsHeldClones.clear();
+  }
+
+  function clearExpiredPendingRemoved() {
+    const now = Date.now();
+    for (const item of Array.from(devtoolsPendingRemoved)) {
+      if (now - item.removedAt <= DEVTOOLS_PENDING_MS) continue;
+      devtoolsPendingRemoved.delete(item);
+    }
+  }
+
+  function findRecentTransientInRemovedNode(node) {
+    if (!(node instanceof Element)) return null;
+    if (node.hasAttribute(DEVTOOLS_HOLD_ATTR)) return null;
+
+    const now = Date.now();
+
+    try {
+      if (node.matches(DEVTOOLS_TRANSIENT_SELECTOR)) {
+        const info = devtoolsRecentVisible.get(node);
+        if (info && now - info.seenAt <= DEVTOOLS_RECENT_VISIBLE_MS) {
+          return { transient: node, info };
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    try {
+      const matches = node.querySelectorAll(DEVTOOLS_TRANSIENT_SELECTOR);
+      for (const match of matches) {
+        const info = devtoolsRecentVisible.get(match);
+        if (info && now - info.seenAt <= DEVTOOLS_RECENT_VISIBLE_MS) {
+          return { transient: match, info };
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    return null;
+  }
+
+  function queueRemovedTransient(record, removedNode) {
+    const found = findRecentTransientInRemovedNode(removedNode);
+    if (!found) return;
+
+    const parent = record.target;
+    if (!(parent instanceof Node)) return;
+
+    devtoolsPendingRemoved.add({
+      removedAt: Date.now(),
+      sourceNode: removedNode,
+      transient: found.transient,
+      info: found.info,
+      parent,
+      nextSibling: record.nextSibling || null
+    });
+
+    clearExpiredPendingRemoved();
+
+    // If the page already blurred/left, restore immediately.
+    if (Date.now() <= devtoolsHoldArmedUntil) {
+      restorePendingTransientUi();
+    }
+  }
+
+  function makeHeldClone(item) {
+    let clone;
+    try {
+      // Clone the whole removed branch, not just the matched child.
+      // This preserves portal/wrapper structure that many UI libraries need.
+      clone = item.sourceNode.cloneNode(true);
+    } catch {
+      return null;
+    }
+
+    if (!(clone instanceof Element)) return null;
+    clone.setAttribute(DEVTOOLS_HOLD_ATTR, 'true');
+
+    // A held inspection copy must never steal the mouse and cause more UI churn.
+    try {
+      clone.style.setProperty('pointer-events', 'none', 'important');
+    } catch {
+      // ignore
+    }
+
+    // If the removed branch itself is the transient node, force it visible.
+    let heldTransient = null;
+    try {
+      heldTransient = clone.matches(DEVTOOLS_TRANSIENT_SELECTOR)
+        ? clone
+        : clone.querySelector(DEVTOOLS_TRANSIENT_SELECTOR);
+    } catch {
+      heldTransient = null;
+    }
+
+    if (heldTransient instanceof Element) {
+      try {
+        heldTransient.style.setProperty('display', item.info?.display || 'block', 'important');
+        heldTransient.style.setProperty('visibility', 'visible', 'important');
+        heldTransient.style.setProperty('opacity', item.info?.opacity || '1', 'important');
+        heldTransient.style.setProperty('pointer-events', 'none', 'important');
+      } catch {
+        // ignore
+      }
+    }
+
+    return clone;
+  }
+
+  function restorePendingTransientUi() {
+    clearExpiredPendingRemoved();
+    if (!devtoolsPendingRemoved.size) return;
+
+    // Keep the newest useful transient only. This avoids a trail of old menus.
+    const items = Array.from(devtoolsPendingRemoved)
+      .sort((a, b) => b.removedAt - a.removedAt);
+
+    const item = items[0];
+    devtoolsPendingRemoved.clear();
+
+    const parent = item.parent;
+    if (!(parent instanceof Node) || !parent.isConnected) return;
+
+    const clone = makeHeldClone(item);
+    if (!clone) return;
+
+    clearDevToolsHeldClones();
+
+    try {
+      const before = item.nextSibling && item.nextSibling.parentNode === parent
+        ? item.nextSibling
+        : null;
+      parent.insertBefore(clone, before);
+      devtoolsHeldClones.add(clone);
+    } catch {
+      // ignore
+    }
+  }
+
+  function armDevToolsHold() {
+    rememberVisibleTransientNodes(true);
+    devtoolsHoldArmedUntil = Date.now() + DEVTOOLS_HOLD_ARM_MS;
+    restorePendingTransientUi();
+  }
+
+  function onDevToolsPointerMove() {
+    rememberVisibleTransientNodes(false);
+  }
+
+  function onDevToolsWindowBlur() {
+    armDevToolsHold();
+  }
+
+  function onDevToolsMouseLeave(event) {
+    if (event.relatedTarget) return;
+    armDevToolsHold();
+  }
+
+  function onDevToolsMouseOut(event) {
+    if (event.relatedTarget) return;
+    armDevToolsHold();
+  }
+
+  function onDevToolsEscape(event) {
+    if (event.key !== 'Escape') return;
+    devtoolsPendingRemoved.clear();
+    clearDevToolsHeldClones();
+  }
+
+  function watchDevToolsTransientMutations(records) {
+    const now = Date.now();
+
+    for (const record of records) {
+      if (record.type === 'childList') {
+        for (const addedNode of record.addedNodes || []) {
+          if (!(addedNode instanceof Element)) continue;
+          if (addedNode.hasAttribute(DEVTOOLS_HOLD_ATTR)) continue;
+
+          try {
+            if (addedNode.matches(DEVTOOLS_TRANSIENT_SELECTOR)) {
+              markVisibleTransient(addedNode, now);
+            }
+            for (const match of addedNode.querySelectorAll(DEVTOOLS_TRANSIENT_SELECTOR)) {
+              markVisibleTransient(match, now);
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        for (const removedNode of record.removedNodes || []) {
+          queueRemovedTransient(record, removedNode);
+        }
+      }
+
+      if (record.type === 'attributes' && record.target instanceof Element) {
+        try {
+          if (record.target.matches(DEVTOOLS_TRANSIENT_SELECTOR)) {
+            markVisibleTransient(record.target, now);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  let devtoolsTransientObserver = null;
+
+  function startDevToolsHoldHelper() {
+    if (devtoolsHoldStarted) return;
+    devtoolsHoldStarted = true;
+
+    window.addEventListener('blur', onDevToolsWindowBlur, true);
+    document.addEventListener('pointermove', onDevToolsPointerMove, true);
+    document.documentElement?.addEventListener('mouseleave', onDevToolsMouseLeave, true);
+    document.addEventListener('mouseout', onDevToolsMouseOut, true);
+    document.addEventListener('keydown', onDevToolsEscape, true);
+
+    try {
+      devtoolsTransientObserver = new MutationObserver(watchDevToolsTransientMutations);
+      devtoolsTransientObserver.observe(document.documentElement || document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'class', 'hidden', 'aria-hidden', 'data-state']
+      });
+    } catch {
+      devtoolsTransientObserver = null;
+    }
+
+    rememberVisibleTransientNodes(true);
+  }
+
+  function stopDevToolsHoldHelper() {
+    if (!devtoolsHoldStarted) return;
+    devtoolsHoldStarted = false;
+
+    window.removeEventListener('blur', onDevToolsWindowBlur, true);
+    document.removeEventListener('pointermove', onDevToolsPointerMove, true);
+    document.documentElement?.removeEventListener('mouseleave', onDevToolsMouseLeave, true);
+    document.removeEventListener('mouseout', onDevToolsMouseOut, true);
+    document.removeEventListener('keydown', onDevToolsEscape, true);
+
+    if (devtoolsTransientObserver) {
+      devtoolsTransientObserver.disconnect();
+      devtoolsTransientObserver = null;
+    }
+
+    devtoolsPendingRemoved.clear();
+    clearDevToolsHeldClones();
+  }
 
   function isContextDeadError(err) {
     const msg = String(err?.message || err || "").toLowerCase();
@@ -79,14 +449,12 @@
       observer = null;
     }
 
+    stopDevToolsHoldHelper();
+
     cleanupRuntime(savedRuntime);
     cleanupRuntime(previewRuntime);
-    cleanupRuntime(bamaChaturbateRuntime);
-    cleanupRuntime(bamaFacebookRuntime);
     savedRuntime = null;
     previewRuntime = null;
-    bamaChaturbateRuntime = null;
-    bamaFacebookRuntime = null;
   }
 
   function contextAlive() {
@@ -94,74 +462,6 @@
       return !!chrome?.runtime?.id;
     } catch {
       return false;
-    }
-  }
-
-
-  function normalizeMatchLine(value) {
-    const raw = String(value || "").trim();
-    if (!raw) return "";
-
-    try {
-      const parsed = new URL(raw.includes("://") ? raw : `https://${raw}`);
-      const parsedHost = String(parsed.hostname || "").trim().toLowerCase();
-      const parsedPath = String(parsed.pathname || "").trim();
-
-      if (!parsedHost) return raw.toLowerCase();
-      if (parsedPath && parsedPath !== "/") return `${parsedHost}${parsedPath}`.replace(/\/+$/, "");
-      return parsedHost;
-    } catch {
-      return raw.toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
-    }
-  }
-
-  function getUrlMatchEntries(siteData) {
-    return String(siteData?.urlMatches || siteData?.linkedUrls || siteData?.extraHosts || "")
-      .split(/\r?\n|,/)
-      .map(normalizeMatchLine)
-      .filter(Boolean);
-  }
-
-  function wildcardToRegExp(pattern) {
-    const escaped = String(pattern || "").replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-    return new RegExp(`^${escaped}$`, "i");
-  }
-
-  function entryMatchesCurrentPage(entry) {
-    const normalized = normalizeMatchLine(entry);
-    if (!normalized) return false;
-
-    if (normalized.includes("*")) {
-      return wildcardToRegExp(normalized).test(host);
-    }
-
-    if (normalized.includes("/")) {
-      const normalizedPage = pageUrl.replace(/^https?:\/\//, "").replace(/\/+$/, "");
-      return normalizedPage === normalized || normalizedPage.startsWith(`${normalized}/`);
-    }
-
-    return host === normalized;
-  }
-
-  function findMatchingSiteData(allSites) {
-    if (!allSites || typeof allSites !== "object") return null;
-
-    if (allSites[host]) return allSites[host];
-
-    for (const [savedHost, siteData] of Object.entries(allSites)) {
-      const normalizedSavedHost = normalizeMatchLine(savedHost);
-      if (host === normalizedSavedHost) return siteData;
-
-      const entries = getUrlMatchEntries(siteData);
-      if (entries.some(entryMatchesCurrentPage)) return siteData;
-    }
-
-    return null;
-  }
-
-  function ensureRootClass() {
-    if (document.documentElement) {
-      document.documentElement.classList.add(ROOT_CLASS);
     }
   }
 
@@ -219,7 +519,7 @@
           id: `${selector}|${regexSource}`
         });
       } catch {
-        // ignore bad regex
+        // ignore
       }
     }
 
@@ -289,8 +589,91 @@
     return cssBySection;
   }
 
+
   function scopeCss(css) {
-    return String(css || "");
+    if (!css || !String(css).trim()) return "";
+
+    const source = String(css);
+    const out = [];
+    let i = 0;
+    const len = source.length;
+
+    function skipWhitespace() {
+      while (i < len && /\s/.test(source[i])) i += 1;
+    }
+
+    while (i < len) {
+      skipWhitespace();
+      if (i >= len) break;
+
+      if (source[i] === "/" && source[i + 1] === "*") {
+        const commentStart = i;
+        i += 2;
+        while (i < len && !(source[i - 1] === "*" && source[i] === "/")) {
+          i += 1;
+        }
+        i += 1;
+        out.push(source.slice(commentStart, Math.min(i, len)));
+        continue;
+      }
+
+      const selectorStart = i;
+      while (i < len && source[i] !== "{") i += 1;
+      if (i >= len) {
+        out.push(source.slice(selectorStart));
+        break;
+      }
+
+      const selector = source.slice(selectorStart, i).trim();
+      i += 1;
+      const bodyStart = i;
+
+      let depth = 1;
+      while (i < len && depth > 0) {
+        if (source[i] === "/" && source[i + 1] === "*") {
+          i += 2;
+          while (i < len && !(source[i - 1] === "*" && source[i] === "/")) {
+            i += 1;
+          }
+          i += 1;
+          continue;
+        }
+
+        if (source[i] === "{") depth += 1;
+        else if (source[i] === "}") depth -= 1;
+        i += 1;
+      }
+
+      const body = source.slice(bodyStart, i - 1);
+
+      if (!selector) continue;
+
+      if (selector.startsWith("@")) {
+        if (/^@keyframes/i.test(selector) || /^@font-face/i.test(selector) || /^@property/i.test(selector)) {
+          out.push(`${selector} {${body}}`);
+        } else {
+          out.push(`${selector} {${scopeCss(body)}}`);
+        }
+        continue;
+      }
+
+      const scopedSelector = selector
+        .split(",")
+        .map(s => s.trim())
+        .filter(Boolean)
+        .map(s => {
+          if (s.startsWith(`html.${ROOT_SCOPE_CLASS}`)) return s;
+          if (s === "html") return `html.${ROOT_SCOPE_CLASS}`;
+          return `html.${ROOT_SCOPE_CLASS} ${s}`;
+        })
+        .join(", ");
+
+      if (scopedSelector) {
+        out.push(`${scopedSelector} {${body}}`);
+      }
+    }
+
+    return out.join("\n");
   }
 
   function buildSavedCss(layout, siteData, rules) {
@@ -308,9 +691,7 @@
     if (rules.length) {
       parts.push(
         "/* Text Match Rule Classes */\n" +
-          rules
-            .map(rule => `html.${ROOT_CLASS} .${rule.className} { ${rule.declarations} }`)
-            .join("\n")
+          rules.map(rule => `html.${ROOT_SCOPE_CLASS} .${rule.className} { ${rule.declarations} }`).join("\n")
       );
     }
 
@@ -327,9 +708,7 @@
     if (rules.length) {
       parts.push(
         "/* Live Preview Text Match Rule Classes */\n" +
-          rules
-            .map(rule => `html.${ROOT_CLASS} .${rule.className} { ${rule.declarations} }`)
-            .join("\n")
+          rules.map(rule => `html.${ROOT_SCOPE_CLASS} .${rule.className} { ${rule.declarations} }`).join("\n")
       );
     }
 
@@ -378,7 +757,7 @@
     try {
       const result = await chrome.storage.local.get([SITE_STORAGE_KEY, GLOBAL_LAYOUT_KEY]);
       const allSites = result[SITE_STORAGE_KEY] || {};
-      const siteData = findMatchingSiteData(allSites);
+      const siteData = allSites[host] || null;
       const layout = result[GLOBAL_LAYOUT_KEY] || null;
       return { siteData, layout };
     } catch (err) {
@@ -396,9 +775,7 @@
       runtime.observer?.disconnect();
     } catch {}
     for (const fn of runtime.cleanups || []) {
-      try {
-        fn();
-      } catch {}
+      try { fn(); } catch {}
     }
   }
 
@@ -479,16 +856,12 @@
       },
       text(value) {
         if (value === undefined) return elements.map(el => el.textContent || "").join("");
-        elements.forEach(el => {
-          el.textContent = value;
-        });
+        elements.forEach(el => { el.textContent = value; });
         return api;
       },
       html(value) {
         if (value === undefined) return elements[0]?.innerHTML ?? "";
-        elements.forEach(el => {
-          if (el instanceof Element) el.innerHTML = value;
-        });
+        elements.forEach(el => { if (el instanceof Element) el.innerHTML = value; });
         return api;
       },
       find(selector) {
@@ -618,10 +991,6 @@
     cleanupRuntime(runtime);
     if (!source || !String(source).trim()) return runtime;
 
-    if (runDeclarativeStyleBlocks(source, runtime)) {
-      return runtime;
-    }
-
     const api = buildScriptApi(runtime);
     const $ = options.useDollar !== false ? api.$ : undefined;
     const $$ = api.$$;
@@ -652,32 +1021,6 @@
     }
 
     return runtime;
-  }
-
-  function runDeclarativeStyleBlocks(source, runtime) {
-    const raw = String(source || "");
-    const blockPattern = /\/\*\s*BSS_STYLE_ID:\s*([^*]+?)\s*\*\/\s*\/\*\s*BSS_STYLE_START\s*\*\/([\s\S]*?)\/\*\s*BSS_STYLE_END\s*\*\//g;
-    let matched = false;
-    let match;
-
-    while ((match = blockPattern.exec(raw))) {
-      matched = true;
-      const rawId = match[1].trim() || "site-script-style";
-      const css = match[2].trim();
-      const styleId = `bama-site-script-${cssEscapeSafe(rawId)}`;
-      let style = document.getElementById(styleId);
-
-      if (!style) {
-        style = document.createElement("style");
-        style.id = styleId;
-        (document.head || document.documentElement).appendChild(style);
-        runtime.cleanups.push(() => style.remove());
-      }
-
-      style.textContent = css;
-    }
-
-    return matched;
   }
 
   function getSavedScriptConfig(siteData) {
@@ -720,466 +1063,6 @@
     }
   }
 
-  function applyBamaFacebookHelpers() {
-    cleanupRuntime(bamaFacebookRuntime);
-    bamaFacebookRuntime = null;
-
-    return;
-
-    if (window.top !== window) return;
-    if (!/(\.|^)facebook\.com$/i.test(host)) return;
-
-    bamaFacebookRuntime = makeRuntime("bama-facebook");
-
-    const HIDDEN_ATTR = "data-bama-facebook-ad-hidden";
-    const TEXT_MARKER_PATTERN =
-      /\b(ad|ads|sponsored|advertisement|paid partnership|suggested for you|suggested post|why am i seeing this|shop now|learn more|sign up|download|install|buy now)\b/i;
-    const ATTR_MARKER_PATTERN =
-      /sponsored|advertisement|adsmanager|\/ads\/|ad_id=|campaign_id=|utm_/i;
-    const CTA_PATTERN = /\b(shop now|learn more|sign up|download|install|buy now|get offer|order now|subscribe)\b/i;
-    const AD_STYLE_PATTERN = /\b(ad|ads|sponsored|paid partnership|advertisement)\b/i;
-
-    function cleanText(value) {
-      return String(value || "")
-        .replace(/[\u200B-\u200D\uFEFF]/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-    }
-
-    function isVisible(el) {
-      if (!(el instanceof HTMLElement)) return false;
-      const style = getComputedStyle(el);
-      const rect = el.getBoundingClientRect();
-      return (
-        style.display !== "none" &&
-        style.visibility !== "hidden" &&
-        Number(style.opacity) !== 0 &&
-        rect.width > 0 &&
-        rect.height > 0
-      );
-    }
-
-    function visibleText(root) {
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-        acceptNode(node) {
-          const parent = node.parentElement;
-          if (!parent || !isVisible(parent)) return NodeFilter.FILTER_REJECT;
-          return cleanText(node.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
-        }
-      });
-
-      const parts = [];
-      while (walker.nextNode()) parts.push(walker.currentNode.nodeValue);
-      return cleanText(parts.join(" "));
-    }
-
-    function attributeText(root) {
-      const parts = [];
-      root.querySelectorAll("[aria-label], [title], [href], [data-pagelet], [data-testid]").forEach((el) => {
-        parts.push(
-          el.getAttribute("aria-label"),
-          el.getAttribute("title"),
-          el.getAttribute("href"),
-          el.getAttribute("data-pagelet"),
-          el.getAttribute("data-testid")
-        );
-      });
-      return cleanText(parts.join(" "));
-    }
-
-    function hasExternalDestination(root) {
-      return Array.from(root.querySelectorAll("a[href]")).some((link) => {
-        try {
-          const url = new URL(link.href, location.href);
-          if (/(\.|^)facebook\.com$/i.test(url.hostname)) return false;
-          if (/(\.|^)fbcdn\.net$/i.test(url.hostname)) return false;
-          if (/(\.|^)fbsbx\.com$/i.test(url.hostname)) return false;
-          return /^https?:$/i.test(url.protocol);
-        } catch {
-          return false;
-        }
-      });
-    }
-
-    function shouldHideCard(card) {
-      const text = visibleText(card);
-      const attrs = attributeText(card);
-
-      if (AD_STYLE_PATTERN.test(text) || ATTR_MARKER_PATTERN.test(attrs)) return true;
-
-      return false;
-    }
-
-    function looksLikeAdMarker(value) {
-      const raw = cleanText(value).toLowerCase();
-      const lettersOnly = raw.replace(/[^a-z]/g, "");
-      return /^(ad|sponsored)(\b|[^a-z])/i.test(raw) || lettersOnly === "ad" || lettersOnly === "sponsored";
-    }
-
-    function findBoundedCardFromMarker(node) {
-      let current = node?.parentElement || null;
-      let best = null;
-      const main = document.querySelector('div[role="main"]');
-      const mainWidth = main?.getBoundingClientRect?.().width || window.innerWidth;
-
-      for (let depth = 0; current && current !== main && depth < 18; depth += 1) {
-        const rect = current.getBoundingClientRect();
-
-        if (
-          rect.width >= 360 &&
-          rect.width <= mainWidth + 80 &&
-          rect.height >= 140 &&
-          rect.height <= Math.max(window.innerHeight * 1.45, 1400)
-        ) {
-          best = current;
-        }
-
-        current = current.parentElement;
-      }
-
-      return best;
-    }
-
-    function hideStandaloneAdMarkers() {
-      const main = document.querySelector('div[role="main"]');
-      if (!main) return;
-
-      const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT, {
-        acceptNode(node) {
-          const text = cleanText(node.nodeValue);
-          if (!looksLikeAdMarker(text)) return NodeFilter.FILTER_REJECT;
-          const parent = node.parentElement;
-          if (!parent || !isVisible(parent)) return NodeFilter.FILTER_REJECT;
-          return NodeFilter.FILTER_ACCEPT;
-        }
-      });
-
-      const markerNodes = [];
-      while (markerNodes.length < 20) {
-        const node = walker.nextNode();
-        if (!node) break;
-        markerNodes.push(node);
-      }
-
-      markerNodes.forEach((node) => {
-        const card = findBoundedCardFromMarker(node);
-        if (card) hideCard(card);
-      });
-
-      main.querySelectorAll("span, div, a").forEach((el) => {
-        if (!(el instanceof HTMLElement) || !isVisible(el)) return;
-
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 160 || rect.height > 80) return;
-
-        const text = cleanText(visibleText(el) || el.textContent);
-        if (!looksLikeAdMarker(text)) return;
-
-        const card = findBoundedCardFromMarker(el);
-        if (card) hideCard(card);
-      });
-
-    }
-
-    function hideCard(card) {
-      if (!(card instanceof HTMLElement) || card.getAttribute(HIDDEN_ATTR) === "true") return;
-      if (
-        !card.matches('[role="article"], div[data-pagelet*="FeedUnit"], div[role="complementary"] > div') &&
-        !card.closest('div[role="main"]')
-      ) {
-        return;
-      }
-      card.setAttribute(HIDDEN_ATTR, "true");
-      card.style.setProperty("display", "none", "important");
-      card.style.setProperty("visibility", "hidden", "important");
-      card.style.setProperty("height", "0", "important");
-      card.style.setProperty("min-height", "0", "important");
-      card.style.setProperty("overflow", "hidden", "important");
-      card.style.setProperty("margin", "0", "important");
-      card.style.setProperty("padding", "0", "important");
-    }
-
-    function scan() {
-      document
-        .querySelectorAll(
-          [
-            'div[role="feed"] [role="article"]',
-            'div[role="main"] [role="article"]',
-            'div[data-pagelet*="FeedUnit"]',
-            'div[role="complementary"] > div:has(a[href])'
-          ].join(",")
-        )
-        .forEach((candidate) => {
-          if (!(candidate instanceof HTMLElement)) return;
-          const card =
-            candidate.closest('[role="article"]') ||
-            candidate.closest('div[data-pagelet*="FeedUnit"]') ||
-            candidate;
-
-          if (!shouldHideCard(card)) return;
-          hideCard(card);
-        });
-
-      hideStandaloneAdMarkers();
-    }
-
-    let scanTimer = 0;
-    function scheduleScan() {
-      if (scanTimer) return;
-      scanTimer = setTimeout(() => {
-        scanTimer = 0;
-        requestAnimationFrame(scan);
-      }, 250);
-    }
-
-    const obs = new MutationObserver(scheduleScan);
-    obs.observe(document.documentElement, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      characterData: true,
-      attributeFilter: ["aria-label", "title", "href", "style", "class"]
-    });
-
-    const interval = setInterval(scan, 1500);
-    bamaFacebookRuntime.cleanups.push(() => {
-      clearTimeout(scanTimer);
-      clearInterval(interval);
-      obs.disconnect();
-    });
-
-    scan();
-    console.log("[Bama Site Styler] Facebook ad cleaner active");
-  }
-
-  function applyBamaChaturbateHelpers(siteData) {
-    cleanupRuntime(bamaChaturbateRuntime);
-    bamaChaturbateRuntime = null;
-
-    return;
-
-    if (window.top !== window) return;
-    if (!/(\.|^)chaturbate\.com$/i.test(host)) return;
-    if (!siteData || siteData.enabled === false) return;
-
-    bamaChaturbateRuntime = makeRuntime("bama-chaturbate");
-
-    const autoIgnoreKeywords = [
-      "ebony",
-      "gaming",
-      "nonnude",
-      "nonude",
-      "nude in prvt",
-      "private",
-      "pvt",
-      "smoking",
-      "ticket",
-    ];
-    const AUTO_IGNORE_CHECKED_ATTR = "data-bama-auto-ignore-checked";
-
-    const keywordPattern = new RegExp(
-      `(${autoIgnoreKeywords
-        .filter(Boolean)
-        .map((keyword) => String(keyword).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-        .sort((a, b) => b.length - a.length)
-        .join("|")})`,
-      "gi"
-    );
-
-    function textMatchesAutoIgnore(text) {
-      const normalized = String(text || "").toLowerCase();
-      return autoIgnoreKeywords.some((keyword) => normalized.includes(String(keyword).toLowerCase()));
-    }
-
-    function getCardText(card) {
-      return [
-        card.querySelector(".RoomCardSubject")?.textContent,
-        card.querySelector(".roomCardSubject")?.textContent,
-        card.querySelector(".bama-mc-card-subject")?.textContent,
-        card.querySelector('[data-testid="room-card-subject"]')?.textContent,
-        card.querySelector("[title]")?.getAttribute("title"),
-        card.textContent
-      ].filter(Boolean).join(" ");
-    }
-
-    function getMatchedKeywords(text) {
-      const normalized = String(text || "").toLowerCase();
-      return autoIgnoreKeywords.filter((keyword) => normalized.includes(String(keyword).toLowerCase()));
-    }
-
-    function highlightKeywordsInElement(root) {
-      if (!root || root.nodeType !== Node.ELEMENT_NODE) return;
-
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-        acceptNode(node) {
-          if (!node.nodeValue || !keywordPattern.test(node.nodeValue)) {
-            keywordPattern.lastIndex = 0;
-            return NodeFilter.FILTER_REJECT;
-          }
-
-          keywordPattern.lastIndex = 0;
-
-          const parent = node.parentElement;
-          if (!parent) return NodeFilter.FILTER_REJECT;
-          if (parent.closest(".bama-auto-ignore-keyword")) return NodeFilter.FILTER_REJECT;
-          if (/^(script|style|textarea|input)$/i.test(parent.tagName)) return NodeFilter.FILTER_REJECT;
-
-          return NodeFilter.FILTER_ACCEPT;
-        }
-      });
-
-      const textNodes = [];
-      while (textNodes.length < 80) {
-        const node = walker.nextNode();
-        if (!node) break;
-        textNodes.push(node);
-      }
-
-      textNodes.forEach((node) => {
-        const frag = document.createDocumentFragment();
-        const text = node.nodeValue;
-        let lastIndex = 0;
-
-        text.replace(keywordPattern, (match, _keyword, index) => {
-          if (index > lastIndex) {
-            frag.appendChild(document.createTextNode(text.slice(lastIndex, index)));
-          }
-
-          const mark = document.createElement("span");
-          mark.className = "bama-auto-ignore-keyword";
-          mark.textContent = match;
-          mark.style.setProperty("color", "#f00", "important");
-          mark.style.setProperty("font-weight", "700", "important");
-          mark.style.setProperty("text-shadow", "0 0 4px rgba(255, 0, 0, 0.75)", "important");
-          frag.appendChild(mark);
-
-          lastIndex = index + match.length;
-          return match;
-        });
-
-        keywordPattern.lastIndex = 0;
-
-        if (lastIndex < text.length) {
-          frag.appendChild(document.createTextNode(text.slice(lastIndex)));
-        }
-
-        node.parentNode?.replaceChild(frag, node);
-      });
-    }
-
-    function highlightCardKeywords(card) {
-      [
-        ".RoomCardSubject",
-        ".roomCardSubject",
-        ".bama-mc-card-subject",
-        '[data-testid="room-card-subject"]',
-        "[data-saved-subject]",
-        "[title]"
-      ].forEach((selector) => {
-        card.querySelectorAll(selector).forEach(highlightKeywordsInElement);
-      });
-    }
-
-    function paintStar(star) {
-      const svg = star.matches?.("svg") ? star : star.querySelector?.("svg");
-
-      star.style.setProperty("opacity", "1", "important");
-
-      if (svg) {
-        svg.style.setProperty(
-          "filter",
-          "drop-shadow(0 0 4px #f00) drop-shadow(0 0 8px #f00)",
-          "important"
-        );
-
-        svg.querySelectorAll("*").forEach((el) => {
-          el.setAttribute("fill", "#f00");
-          el.setAttribute("stroke", "#f00");
-          el.setAttribute("opacity", "1");
-          el.style.setProperty("fill", "#f00", "important");
-          el.style.setProperty("stroke", "#f00", "important");
-          el.style.setProperty("opacity", "1", "important");
-        });
-
-        return;
-      }
-
-      star.style.setProperty(
-        "filter",
-        "brightness(0) saturate(100%) invert(9%) sepia(100%) saturate(10000%) hue-rotate(0deg) brightness(260%) contrast(180%) drop-shadow(0 0 4px #f00) drop-shadow(0 0 8px #f00)",
-        "important"
-      );
-    }
-
-    function autoIgnoreByDescription() {
-      document.querySelectorAll('li[data-testid="room-card"], [data-testid="room-card"]').forEach((card) => {
-        if (card.getAttribute(AUTO_IGNORE_CHECKED_ATTR) === "true") return;
-        card.setAttribute(AUTO_IGNORE_CHECKED_ATTR, "true");
-
-        const text = getCardText(card);
-        const matchedKeywords = getMatchedKeywords(text);
-        if (!matchedKeywords.length) return;
-
-        card.setAttribute("data-bama-auto-ignored", "true");
-        card.setAttribute("data-bama-auto-ignore-keywords", matchedKeywords.join(","));
-        highlightCardKeywords(card);
-
-        const ignoredTarget =
-          card.querySelector("[data-perm-state]") ||
-          card.querySelector("a[data-room]") ||
-          card;
-
-        ignoredTarget.setAttribute("data-perm-state", "ignored");
-      });
-    }
-
-    function paintIgnoredFollowStars() {
-      document.querySelectorAll('[data-perm-state="ignored"]').forEach((ignoredEl) => {
-        const card = ignoredEl.closest(
-          'li[data-testid="room-card"], [data-testid="room-card"], li[class*="roomCard"], li[class*="RoomCard"]'
-        );
-
-        if (!card) return;
-
-        card
-          .querySelectorAll('[data-testid="follow-star"], .follow_star, [class*="followStar"], [class*="follow_star"]')
-          .forEach(paintStar);
-      });
-    }
-
-    function run() {
-      autoIgnoreByDescription();
-      paintIgnoredFollowStars();
-    }
-
-    let runTimer = 0;
-    function scheduleRun() {
-      if (runTimer) return;
-
-      runTimer = setTimeout(() => {
-        runTimer = 0;
-        requestAnimationFrame(run);
-      }, 250);
-    }
-
-    const obs = new MutationObserver(scheduleRun);
-
-    obs.observe(document.documentElement, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      attributeFilter: ["data-perm-state"]
-    });
-
-    bamaChaturbateRuntime.cleanups.push(() => {
-      clearTimeout(runTimer);
-      obs.disconnect();
-    });
-    run();
-
-    console.log("[Bama Site Styler] Chaturbate ignored-star helper active", autoIgnoreKeywords);
-  }
-
   function applySavedScript(siteData) {
     const cfg = getSavedScriptConfig(siteData);
 
@@ -1217,7 +1100,6 @@
     }
 
     try {
-      ensureRootClass();
       ensureStyleTag(SAVED_STYLE_ID);
       ensureStyleTag(PREVIEW_STYLE_ID);
 
@@ -1227,15 +1109,14 @@
       const siteData = data?.siteData || null;
       const layout = data?.layout || null;
 
+      document.documentElement.classList.add(ROOT_SCOPE_CLASS);
       applySavedLayer(siteData, layout);
-      applyBamaFacebookHelpers();
-      applyBamaChaturbateHelpers(siteData);
       applyPreviewLayer();
 
-if (rerunScripts) {
-  applySavedScript(siteData);
-  applyPreviewScript();
-}
+      if (rerunScripts) {
+        applySavedScript(siteData);
+        applyPreviewScript();
+      }
     } catch (err) {
       if (isContextDeadError(err)) {
         kill();
@@ -1253,10 +1134,22 @@ if (rerunScripts) {
   }
 
   function startObserver() {
-  if (isDead || !document.documentElement) return;
+    if (isDead || !document.documentElement) return;
 
-  if (observer) observer.disconnect();
-}
+    if (observer) observer.disconnect();
+
+    observer = new MutationObserver(records => {
+      if (isDead) return;
+      
+      scheduleApply(150, false);
+    });
+
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true
+    });
+  }
 
   try {
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -1349,10 +1242,10 @@ if (rerunScripts) {
       return;
     }
 
-    ensureRootClass();
     ensureStyleTag(SAVED_STYLE_ID);
     ensureStyleTag(PREVIEW_STYLE_ID);
 
+    
     void applyEverything({ rerunScripts: true });
     startObserver();
   }
@@ -1366,4 +1259,402 @@ if (rerunScripts) {
   } catch {
     kill();
   }
+})();
+
+/* =========================================================
+   BAMA SITE STYLER - DEVTOOLS TRANSIENT UI HOLD
+   Keeps tooltips/popovers available for inspection.
+   ========================================================= */
+
+(() => {
+    const BSS_DEVTOOLS_HOLD_KEY = "bssDevToolsHoldEnabled";
+
+    document.addEventListener("keydown", event => {
+        if (event.repeat || !event.ctrlKey || !event.shiftKey || event.altKey || event.code !== "KeyH") return;
+
+        event.preventDefault();
+        event.stopPropagation();
+
+        const enabled = sessionStorage.getItem(BSS_DEVTOOLS_HOLD_KEY) === "1";
+        sessionStorage.setItem(BSS_DEVTOOLS_HOLD_KEY, enabled ? "0" : "1");
+
+        location.reload();
+    }, true);
+
+    // OFF by default. Ctrl+Shift+H toggles it for this tab.
+    if (sessionStorage.getItem(BSS_DEVTOOLS_HOLD_KEY) !== "1") return;
+
+    if (window.__bssDevToolsHoldInstalled) return;
+    window.__bssDevToolsHoldInstalled = true;
+
+    const HOLD_ATTR = "data-bss-devtools-held";
+    const MAX_AGE = 6000;
+
+    const SELECTOR = [
+        "#mouse-over-popover",
+        '[role="tooltip"]',
+        '[role="menu"]',
+        '[role="listbox"]',
+        '[role="dialog"]',
+        '[aria-modal="true"]',
+        "[data-popper-placement]",
+        "[data-radix-popper-content-wrapper]",
+        '[id*="tooltip" i]',
+        '[id*="popover" i]',
+        '[id*="popper" i]',
+        '[id*="mouse-over" i]',
+        '[class*="tooltip" i]',
+        '[class*="popover" i]',
+        '[class*="popper" i]',
+        ".MuiPopover-root",
+        ".MuiPopper-root"
+    ].join(",");
+
+    let snapshot = null;
+    let removedAt = 0;
+    let heldElement = null;
+    let scanTimer = null;
+
+    function isVisible(el) {
+        if (!(el instanceof Element)) return false;
+        if (el.hasAttribute(HOLD_ATTR)) return false;
+
+        try {
+            const style = getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+
+            return (
+                style.display !== "none" &&
+                style.visibility !== "hidden" &&
+                style.visibility !== "collapse" &&
+                parseFloat(style.opacity || "1") > 0 &&
+                rect.width > 1 &&
+                rect.height > 1
+            );
+        } catch {
+            return false;
+        }
+    }
+
+    function remember(el) {
+        if (!isVisible(el)) return;
+
+        try {
+            const rect = el.getBoundingClientRect();
+
+            snapshot = {
+                html: el.cloneNode(true),
+                left: rect.left,
+                top: rect.top,
+                width: rect.width,
+                height: rect.height
+            };
+
+            removedAt = 0;
+        } catch {}
+    }
+
+    function scan(root = document) {
+        const found = [];
+
+        try {
+            if (
+                root instanceof Element &&
+                root.matches(SELECTOR)
+            ) {
+                found.push(root);
+            }
+
+            if (root.querySelectorAll) {
+                found.push(
+                    ...root.querySelectorAll(SELECTOR)
+                );
+            }
+        } catch {
+            return;
+        }
+
+        /*
+         * MakerWorld's popover gets priority.
+         */
+        const makerWorldPopover = found.find(
+            el => el.id === "mouse-over-popover" && isVisible(el)
+        );
+
+        if (makerWorldPopover) {
+            remember(makerWorldPopover);
+            return;
+        }
+
+        for (const el of found) {
+            if (isVisible(el)) {
+                remember(el);
+            }
+        }
+    }
+
+    function scheduleScan() {
+        clearTimeout(scanTimer);
+
+        scanTimer = setTimeout(() => {
+            scan(document);
+        }, 0);
+    }
+
+    function clearHeld() {
+        if (!heldElement) return;
+
+        try {
+            heldElement.remove();
+        } catch {}
+
+        heldElement = null;
+    }
+
+    function holdLast() {
+        if (!snapshot) return;
+
+        if (
+            removedAt &&
+            Date.now() - removedAt > MAX_AGE
+        ) {
+            return;
+        }
+
+        clearHeld();
+
+        try {
+            const clone = snapshot.html.cloneNode(true);
+
+            clone.setAttribute(HOLD_ATTR, "true");
+            clone.removeAttribute("hidden");
+            clone.removeAttribute("inert");
+            clone.setAttribute("aria-hidden", "false");
+
+            const style = clone.style;
+
+            style.setProperty(
+                "display",
+                "block",
+                "important"
+            );
+
+            style.setProperty(
+                "visibility",
+                "visible",
+                "important"
+            );
+
+            style.setProperty(
+                "opacity",
+                "1",
+                "important"
+            );
+
+            style.setProperty(
+                "pointer-events",
+                "auto",
+                "important"
+            );
+
+            style.setProperty(
+                "position",
+                "fixed",
+                "important"
+            );
+
+            style.setProperty(
+                "left",
+                Math.max(0, snapshot.left) + "px",
+                "important"
+            );
+
+            style.setProperty(
+                "top",
+                Math.max(0, snapshot.top) + "px",
+                "important"
+            );
+
+            style.setProperty(
+                "right",
+                "auto",
+                "important"
+            );
+
+            style.setProperty(
+                "bottom",
+                "auto",
+                "important"
+            );
+
+            style.setProperty(
+                "width",
+                snapshot.width + "px",
+                "important"
+            );
+
+            style.setProperty(
+                "min-height",
+                snapshot.height + "px",
+                "important"
+            );
+
+            style.setProperty(
+                "max-height",
+                "none",
+                "important"
+            );
+
+            style.setProperty(
+                "transform",
+                "none",
+                "important"
+            );
+
+            style.setProperty(
+                "z-index",
+                "2147483646",
+                "important"
+            );
+
+            (document.body || document.documentElement)
+                .appendChild(clone);
+
+            heldElement = clone;
+
+        } catch {}
+    }
+
+    function containsTransient(node) {
+        if (!(node instanceof Element)) return false;
+        if (node.hasAttribute(HOLD_ATTR)) return false;
+
+        try {
+            if (node.matches(SELECTOR)) {
+                return true;
+            }
+
+            return !!node.querySelector(SELECTOR);
+
+        } catch {
+            return false;
+        }
+    }
+
+    const observer = new MutationObserver(records => {
+
+        for (const record of records) {
+
+            if (record.type === "childList") {
+
+                for (const added of record.addedNodes) {
+                    if (!(added instanceof Element)) continue;
+                    if (added.hasAttribute(HOLD_ATTR)) continue;
+
+                    scan(added);
+                }
+
+                for (const removed of record.removedNodes) {
+
+                    if (containsTransient(removed)) {
+                        removedAt = Date.now();
+                    }
+                }
+            }
+
+            if (
+                record.type === "attributes" &&
+                record.target instanceof Element
+            ) {
+                try {
+                    if (!record.target.matches(SELECTOR)) {
+                        continue;
+                    }
+
+                    if (isVisible(record.target)) {
+                        remember(record.target);
+                    } else {
+                        removedAt = Date.now();
+                    }
+
+                } catch {}
+            }
+        }
+    });
+
+    observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: [
+            "class",
+            "style",
+            "hidden",
+            "aria-hidden"
+        ]
+    });
+
+    /*
+     * Keep updating our copy while hovering around
+     * dynamic controls.
+     */
+    document.addEventListener(
+        "pointerover",
+        scheduleScan,
+        true
+    );
+
+    /*
+     * Here's the important part:
+     *
+     * The popup may ALREADY have disappeared by the time
+     * the mouse reaches DevTools. We remember the last one
+     * for several seconds and restore it here.
+     */
+    document.documentElement.addEventListener(
+        "mouseleave",
+        event => {
+            if (event.relatedTarget) return;
+
+            holdLast();
+        },
+        true
+    );
+
+    window.addEventListener(
+        "blur",
+        holdLast,
+        true
+    );
+
+    /*
+     * Coming back to the webpage releases our frozen copy.
+     */
+    document.documentElement.addEventListener(
+        "mouseenter",
+        clearHeld,
+        true
+    );
+
+    window.addEventListener(
+        "focus",
+        clearHeld,
+        true
+    );
+
+    /*
+     * ESC also removes anything we're holding.
+     */
+    document.addEventListener(
+        "keydown",
+        event => {
+            if (event.key === "Escape") {
+                clearHeld();
+            }
+        },
+        true
+    );
+
+    scan(document);
+
 })();
