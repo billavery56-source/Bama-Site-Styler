@@ -2,7 +2,7 @@
   --bg: #070707;
   --panel: #120000;
   --panel-2: #1a0505;
-  --panel-3: #260706;
+  --panel-3: #260707;
   --line: #a24b00;
   --text: #f8eaa4;
   --muted: #d7b866;
@@ -150,6 +150,29 @@ body {
   letter-spacing: 0.02em;
 }
 
+.backup-folder-help,
+.backup-folder-status {
+  font-size: 0.9rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.backup-folder-help {
+  color: #e0b880;
+}
+
+.backup-folder-help code {
+  color: #fff0b2;
+}
+
+.backup-folder-status {
+  color: #9de6a6;
+}
+
+.backup-folder-status.needs-attention {
+  color: #ffd36f;
+}
+
 .btn {
   appearance: none;
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -178,6 +201,20 @@ body {
 
 .btn-blue {
   background: linear-gradient(180deg, var(--btn-blue-1), var(--btn-blue-2));
+}
+
+.btn-blue.unsaved {
+  background: linear-gradient(180deg, #d17a00, #8e4c00);
+  border-color: rgba(255, 207, 118, 0.45);
+  color: #fff6d7;
+  box-shadow:
+    0 0 0 1px rgba(255, 191, 92, 0.22),
+    0 0 14px rgba(255, 164, 32, 0.26),
+    0 2px 8px var(--shadow);
+}
+
+.btn-blue.unsaved:hover {
+  filter: brightness(1.1);
 }
 
 .btn-red {
@@ -413,48 +450,6 @@ body {
 .field-block textarea,
 .section-notes-textarea {
   min-height: 180px;
-}
-
-
-.linked-url-tools {
-  display: grid;
-  grid-template-columns: minmax(220px, 1fr) auto auto auto auto;
-  gap: 10px;
-  align-items: center;
-  margin-top: 10px;
-}
-
-.linked-url-tools input {
-  min-width: 0;
-}
-
-.small-action-btn {
-  border: 1px solid rgba(255, 217, 119, 0.45);
-  border-radius: 10px;
-  background: linear-gradient(180deg, #9b5b00, #673400);
-  color: #fff6cf;
-  font-weight: 800;
-  padding: 10px 12px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.small-action-btn:hover {
-  filter: brightness(1.12);
-}
-
-.small-action-btn.danger-soft {
-  background: linear-gradient(180deg, #8c1414, #530606);
-}
-
-@media (max-width: 980px) {
-  .linked-url-tools {
-    grid-template-columns: 1fr 1fr;
-  }
-
-  .linked-url-tools input {
-    grid-column: 1 / -1;
-  }
 }
 
 .notes-panel-copy {
@@ -812,53 +807,384 @@ body {
     align-self: flex-end;
   }
 }
+/* =========================================================
+   Universal Icon Library
+   ========================================================= */
 
-#saveSiteBtn.unsaved {
-  background: #ff9800;
-  color: #111;
-  box-shadow: 0 0 10px rgba(255, 152, 0, 0.55);
+.icon-library-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid rgba(255, 190, 85, 0.24);
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(255, 140, 0, 0.09), rgba(90, 30, 0, 0.08));
 }
 
-#saveSiteBtn.unsaved:hover {
-  background: #ffb74d;
-  color: #111;
+.icon-library-panel-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: #ffd977;
+  font-size: 0.95rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
 }
+
+.icon-library-count {
+  color: #fff0b2;
+  font-size: 0.82rem;
+  font-weight: 700;
+  opacity: 0.88;
+}
+
+.icon-library-modal-card {
+  width: min(1120px, calc(100vw - 48px));
+  max-height: min(86vh, 900px);
+}
+
+.icon-library-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 220px;
+  overflow: hidden;
+}
+
+.icon-library-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.icon-library-help {
+  flex: 1 1 420px;
+  margin: 0;
+  color: #e0b880;
+  line-height: 1.45;
+}
+
+.icon-library-help code {
+  color: #fff0b2;
+}
+
+.icon-library-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 14px;
+  min-height: 0;
+  overflow: auto;
+  padding: 2px 4px 6px 2px;
+}
+
+.icon-library-empty {
+  display: grid;
+  place-items: center;
+  min-height: 220px;
+  padding: 28px;
+  border: 1px dashed rgba(255, 190, 85, 0.35);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.025);
+  color: #e0b880;
+  text-align: center;
+  line-height: 1.5;
+}
+
+.icon-library-empty.hidden {
+  display: none;
+}
+
+.icon-library-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid rgba(255, 190, 85, 0.24);
+  border-radius: 14px;
+  background: linear-gradient(180deg, #250606, #150202);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+}
+
+.icon-library-card:hover {
+  filter: brightness(1.08);
+}
+
+.icon-library-preview {
+  display: grid;
+  place-items: center;
+  height: 96px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  background:
+    linear-gradient(45deg, #242424 25%, transparent 25%),
+    linear-gradient(-45deg, #242424 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #242424 75%),
+    linear-gradient(-45deg, transparent 75%, #242424 75%),
+    #151515;
+  background-size: 18px 18px;
+  background-position: 0 0, 0 9px, 9px -9px, -9px 0;
+  overflow: hidden;
+}
+
+.icon-library-preview img {
+  display: block;
+  max-width: 72px;
+  max-height: 72px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.icon-library-name {
+  overflow: hidden;
+  color: #f0e890;
+  font-size: 1rem;
+  font-weight: 800;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.icon-library-code {
+  display: block;
+  overflow: hidden;
+  padding: 8px 9px;
+  border-radius: 9px;
+  background: #080808;
+  color: #7ee7ff;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 0.79rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.icon-library-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 7px;
+  margin-top: auto;
+}
+
+.icon-library-actions button {
+  appearance: none;
+  min-width: 0;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 9px;
+  padding: 8px 7px;
+  color: #fff2bd;
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.icon-library-actions button:hover {
+  filter: brightness(1.12);
+}
+
+.icon-copy-btn {
+  background: linear-gradient(180deg, var(--btn-blue-1), var(--btn-blue-2));
+}
+
+.icon-rename-btn {
+  background: linear-gradient(180deg, var(--btn-amber-1), var(--btn-amber-2));
+}
+
+.icon-delete-btn {
+  background: linear-gradient(180deg, var(--btn-red-1), var(--btn-red-2));
+}
+
+@media (max-width: 760px) {
+  .icon-library-modal-card {
+    width: calc(100vw - 24px);
+    max-height: 92vh;
+  }
+
+  .icon-library-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* =========================================================
+   Jump Tags
+   ========================================================= */
 
 .jump-tags-panel {
-  background: #151515;
-  border: 1px solid #9e6a00;
-  border-radius: 10px;
-  padding: 10px;
   margin: 10px 0 12px;
+  padding: 10px;
+  border: 1px solid #6d4300;
+  border-radius: 12px;
+  background: #090909;
+}
+
+.jump-tags-panel.hidden {
+  display: none !important;
 }
 
 .jump-tags-title {
-  color: #ffcc33;
-  font-weight: 800;
   margin-bottom: 8px;
+  color: #f0e890;
+  font-size: 15px;
+  font-weight: 700;
 }
 
 .jump-tags-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 7px;
+  gap: 6px;
 }
 
 .jump-tag-btn {
-  background: #7a0019;
-  color: #fff;
-  border: 1px solid #ffcc33;
-  border-radius: 999px;
-  padding: 6px 10px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+
+  padding: 5px 9px;
+  border: 1px solid #795000;
+  border-radius: 8px;
+
+  background: #171008;
+  color: #e0b880;
+
+  font-size: 13px;
+  font-weight: 600;
+
   cursor: pointer;
-  font-weight: 700;
 }
 
 .jump-tag-btn:hover {
-  background: #a00024;
+  filter: brightness(1.5);
 }
 
-.jump-tags-empty {
+.jump-tag-btn.active {
+  background: #6f0000;
+  border-color: #ffb000;
+  color: #fff;
+}
+
+.jump-tag-label {
+  white-space: nowrap;
+}
+
+.jump-tag-line {
+  padding-left: 7px;
+  border-left: 1px solid #72552c;
   color: #aaa;
-  font-style: italic;
+  font-size: 11px;
+}
+
+/* =========================================================
+   Manage Sections — Fixed Top / Scrolling Section List
+   ========================================================= */
+
+
+/* Keep the Manage Sections window itself stationary */
+
+#manageSectionsModal .modal-card.wide {
+  display: flex;
+  flex-direction: column;
+
+  height: min(88vh, 900px);
+  max-height: min(88vh, 900px);
+
+  overflow: hidden;
+}
+
+
+/* =========================================================
+   Static Header
+   Manage Sections + Close Button
+   ========================================================= */
+
+#manageSectionsModal .modal-head {
+  flex: 0 0 auto;
+
+  background: #180000;
+
+  position: relative;
+  z-index: 10;
+}
+
+
+/* =========================================================
+   Manage Sections Body
+   ========================================================= */
+
+#manageSectionsModal .modal-body {
+  display: flex;
+  flex-direction: column;
+
+  flex: 1 1 auto;
+  min-height: 0;
+
+  overflow: hidden;
+
+  padding: 18px;
+}
+
+
+/* =========================================================
+   Static Manager Buttons
+   Add Section + Prepare Clean Layout
+   ========================================================= */
+
+#manageSectionsModal .manager-actions {
+  flex: 0 0 auto;
+
+  margin-bottom: 14px;
+
+  background: #180000;
+
+  position: relative;
+  z-index: 9;
+}
+
+
+/* =========================================================
+   Scrolling Section List
+   ========================================================= */
+
+#manageSectionsModal .sections-manager-list {
+  display: flex;
+  flex-direction: column;
+
+  flex: 1 1 auto;
+  min-height: 0;
+
+  gap: 10px;
+
+  overflow-y: auto;
+  overflow-x: hidden;
+
+  padding-right: 8px;
+  padding-bottom: 8px;
+
+  scrollbar-gutter: stable;
+}
+
+
+/* =========================================================
+   Section Manager Scrollbar
+   ========================================================= */
+
+#manageSectionsModal .sections-manager-list::-webkit-scrollbar {
+  width: 10px;
+}
+
+#manageSectionsModal .sections-manager-list::-webkit-scrollbar-track {
+  background: #100000;
+  border-radius: 10px;
+}
+
+#manageSectionsModal .sections-manager-list::-webkit-scrollbar-thumb {
+  background: #6d4300;
+  border-radius: 10px;
+  border: 2px solid #100000;
+}
+
+#manageSectionsModal .sections-manager-list::-webkit-scrollbar-thumb:hover {
+  background: #a8600a;
 }

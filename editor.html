@@ -65,12 +65,34 @@
           <button id="reloadBtn" class="btn btn-blue">Reload</button>
         </div>
 
+        <!-- Universal Icon Library -->
+        <div class="backup-panel icon-library-panel">
+          <div class="backup-panel-title">Replacement Icons</div>
+
+          <div class="sidebar-actions single">
+            <button id="iconLibraryBtn" class="btn btn-amber">
+              Icon Library
+            </button>
+          </div>
+        </div>
+
         <div class="backup-panel">
           <div class="backup-panel-title">Backups</div>
 
+          <div class="backup-folder-help">
+            Automatic backups live outside Chrome. Recommended folder:
+            <code>D:\Bama Site Styler Backups</code>
+          </div>
+
+          <div id="backupFolderStatus" class="backup-folder-status">
+            Automatic backup: Not configured
+          </div>
+
           <div class="sidebar-actions single">
+            <button id="chooseBackupFolderBtn" class="btn btn-amber">Choose Backup Folder</button>
+            <button id="backupNowBtn" class="btn btn-blue">Backup Now</button>
             <button id="exportBackupBtn" class="btn btn-blue">Export Backup As...</button>
-            <button id="importBackupBtn" class="btn btn-amber">Import Backup</button>
+            <button id="importBackupBtn" class="btn btn-amber">Restore / Import Backup</button>
           </div>
 
           <input
@@ -102,6 +124,34 @@
           <div id="status" class="status-text">Loaded.</div>
         </div>
       </header>
+
+      <!-- Global editor-only Find bar. Wired by scripts/editor.js. -->
+      <div id="editorFindBar" class="editor-find-bar" hidden>
+        <div class="editor-find-scope">Find in active editor</div>
+
+        <input
+          id="editorFindInput"
+          type="search"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="Find in code..."
+          aria-label="Find in active editor"
+        />
+
+        <div id="editorFindCount" class="editor-find-count">0 of 0</div>
+
+        <button id="editorFindPrevBtn" type="button" class="btn btn-amber slim" title="Previous match (Shift+Enter)">
+          Previous
+        </button>
+
+        <button id="editorFindNextBtn" type="button" class="btn btn-amber slim" title="Next match (Enter)">
+          Next
+        </button>
+
+        <button id="editorFindCloseBtn" type="button" class="btn btn-red slim" title="Close Find (Esc)">
+          Close
+        </button>
+      </div>
 
       <section
         class="editor-section active"
@@ -166,6 +216,14 @@
             <button id="sectionNotesBtn" class="btn btn-amber slim">
               Notes
             </button>
+            <button
+              type="button"
+              class="btn btn-blue slim editor-find-open-btn"
+              data-find-editor="code"
+              title="Find in this CSS section (Ctrl+F)"
+            >
+              Find (Ctrl+F)
+            </button>
           </div>
 
           <div class="toolbar-shortcut">Ctrl+Space = autocomplete</div>
@@ -193,6 +251,14 @@
             <button id="scriptClearBtn" class="btn btn-red slim">
               Clear Script
             </button>
+            <button
+              type="button"
+              class="btn btn-blue slim editor-find-open-btn"
+              data-find-editor="script"
+              title="Find in Site Script (Ctrl+F)"
+            >
+              Find (Ctrl+F)
+            </button>
           </div>
 
           <div class="toolbar-shortcut">Use $() or plain JavaScript DOM code</div>
@@ -209,6 +275,14 @@
           <div class="toolbar-left">
             <button id="sortTextRulesBtn" class="btn btn-amber slim">
               Sort Selection (F9)
+            </button>
+            <button
+              type="button"
+              class="btn btn-blue slim editor-find-open-btn"
+              data-find-editor="textRules"
+              title="Find in Text Match Rules (Ctrl+F)"
+            >
+              Find (Ctrl+F)
             </button>
           </div>
         </div>
@@ -228,6 +302,47 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Icon Library Modal -->
+  <div id="iconLibraryModal" class="modal hidden">
+    <div class="modal-card wide icon-library-modal-card">
+      <div class="modal-head">
+        <div>
+          <h3>Replacement Icon Library</h3>
+          <div id="iconLibraryCount" class="icon-library-count">0 icons</div>
+        </div>
+        <button id="closeIconLibraryBtn" class="modal-close">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="icon-library-toolbar">
+          <button id="addIconBtn" class="btn btn-amber">
+            Add Icon(s)
+          </button>
+
+          <div class="icon-library-help">
+            Add PNG, JPG, WebP, GIF, or SVG images once, then use
+            <code>--bama-icon: "icon-name";</code>
+            in any site's CSS.
+          </div>
+        </div>
+
+        <input
+          id="iconFileInput"
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,image/*"
+          multiple
+          hidden
+        />
+
+        <div id="iconLibraryEmpty" class="icon-library-empty">
+          No replacement icons yet. Click <strong>Add Icon(s)</strong>.
+        </div>
+
+        <div id="iconLibraryGrid" class="icon-library-grid"></div>
+      </div>
+    </div>
   </div>
 
   <!-- Help Modal -->

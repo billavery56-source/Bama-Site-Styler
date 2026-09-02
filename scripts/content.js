@@ -1,4 +1,29 @@
 ﻿(() => {
+  /* =========================================================
+     SINGLE-INSTANCE GUARD
+     ---------------------------------------------------------
+     The editor can occasionally inject content.js manually when
+     reconnecting to a tab. Do not allow more than one live BSS
+     content runtime in the same page/frame.
+     ========================================================= */
+
+  const BSS_INSTANCE_KEY = "__BAMA_SITE_STYLER_CONTENT_INSTANCE__";
+
+  try {
+    const existingInstance = globalThis[BSS_INSTANCE_KEY];
+
+    if (existingInstance?.active) {
+      return;
+    }
+
+    globalThis[BSS_INSTANCE_KEY] = {
+      active: true,
+      startedAt: Date.now()
+    };
+  } catch {
+    // If the guard itself cannot be stored, continue normally.
+  }
+
   function shouldSkipPage() {
     try {
       const protocol = String(location.protocol || "").toLowerCase();
@@ -34,6 +59,7 @@
 
   const SITE_STORAGE_KEY = "siteStylesByHost";
   const GLOBAL_LAYOUT_KEY = "bssGlobalLayout";
+  const ICON_LIBRARY_KEY = "bamaIconLibrary";
 
   const SAVED_STYLE_ID = "bama-site-styler-style";
   const PREVIEW_STYLE_ID = "bama-site-styler-preview-style";
@@ -53,10 +79,23 @@
   let previewDomScript = "";
   let previewScriptEnabled = false;
   let previewScriptUseDollar = true;
-  let previewScriptWatchDom = true;
+  let previewScriptWatchDom = false;
 
   let savedRuntime = null;
   let previewRuntime = null;
+  let userScriptsWarningShown = false;
+
+  // Universal replacement-icon engine. Icons are stored in extension storage
+  // as data URLs and rendered into canvas overlays, so the page never needs
+  // to fetch the icon from an outside image host. This avoids site CSP /
+  // hotlink restrictions for Bama Site Styler icons.
+  let currentIconLibrary = {};
+  let iconLibraryLoaded = false;
+  let savedIconAssignments = new Map();
+  let previewIconAssignments = new Map();
+  const iconOverlayStates = new Map();
+  const iconBitmapCache = new Map();
+  let iconResizeObserver = null;
 
   /* =========================================================
      DEVTOOLS HOLD HELPER - V2
@@ -326,10 +365,6 @@
     restorePendingTransientUi();
   }
 
-  function onDevToolsPointerMove() {
-    rememberVisibleTransientNodes(false);
-  }
-
   function onDevToolsWindowBlur() {
     armDevToolsHold();
   }
@@ -340,8 +375,11 @@
   }
 
   function onDevToolsMouseOut(event) {
-    if (event.relatedTarget) return;
-    armDevToolsHold();
+    // Capture the transient UI before the page's own mouseout handler can hide it.
+    rememberVisibleTransientNodes(false);
+    if (!event.relatedTarget) {
+      armDevToolsHold();
+    }
   }
 
   function onDevToolsEscape(event) {
@@ -395,18 +433,18 @@
     devtoolsHoldStarted = true;
 
     window.addEventListener('blur', onDevToolsWindowBlur, true);
-    document.addEventListener('pointermove', onDevToolsPointerMove, true);
     document.documentElement?.addEventListener('mouseleave', onDevToolsMouseLeave, true);
     document.addEventListener('mouseout', onDevToolsMouseOut, true);
     document.addEventListener('keydown', onDevToolsEscape, true);
 
     try {
       devtoolsTransientObserver = new MutationObserver(watchDevToolsTransientMutations);
+      // Child-list changes are enough to catch most tooltips/popovers.
+      // Do NOT watch class/style attributes across the entire page: video sites
+      // mutate those constantly and that can cause severe playback buffering.
       devtoolsTransientObserver.observe(document.documentElement || document.body, {
         childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['style', 'class', 'hidden', 'aria-hidden', 'data-state']
+        subtree: true
       });
     } catch {
       devtoolsTransientObserver = null;
@@ -420,7 +458,6 @@
     devtoolsHoldStarted = false;
 
     window.removeEventListener('blur', onDevToolsWindowBlur, true);
-    document.removeEventListener('pointermove', onDevToolsPointerMove, true);
     document.documentElement?.removeEventListener('mouseleave', onDevToolsMouseLeave, true);
     document.removeEventListener('mouseout', onDevToolsMouseOut, true);
     document.removeEventListener('keydown', onDevToolsEscape, true);
@@ -434,6 +471,62 @@
     clearDevToolsHeldClones();
   }
 
+  const DEVTOOLS_HOLD_TOGGLE_ATTR = "data-bss-devtools-hold-status";
+
+  function showDevToolsHoldStatus(enabled) {
+    try {
+      document.querySelector(`[${DEVTOOLS_HOLD_TOGGLE_ATTR}]`)?.remove();
+
+      const badge = document.createElement("div");
+      badge.setAttribute(DEVTOOLS_HOLD_TOGGLE_ATTR, "true");
+      badge.textContent = enabled
+        ? "Bama DevTools Hold: ON"
+        : "Bama DevTools Hold: OFF";
+
+      badge.style.setProperty("position", "fixed", "important");
+      badge.style.setProperty("right", "18px", "important");
+      badge.style.setProperty("bottom", "18px", "important");
+      badge.style.setProperty("z-index", "2147483647", "important");
+      badge.style.setProperty("padding", "10px 14px", "important");
+      badge.style.setProperty("border", "2px solid #e0b880", "important");
+      badge.style.setProperty("border-radius", "8px", "important");
+      badge.style.setProperty("background", "#151515", "important");
+      badge.style.setProperty("color", enabled ? "#7CFC00" : "#ff6666", "important");
+      badge.style.setProperty("font", "700 14px/1.2 Arial, sans-serif", "important");
+      badge.style.setProperty("box-shadow", "0 4px 16px rgba(0,0,0,.45)", "important");
+      badge.style.setProperty("pointer-events", "none", "important");
+
+      (document.body || document.documentElement).appendChild(badge);
+      setTimeout(() => badge.remove(), 1800);
+    } catch {
+      // Status badge is optional.
+    }
+  }
+
+  function toggleDevToolsHoldHelper() {
+    if (devtoolsHoldStarted) {
+      stopDevToolsHoldHelper();
+      showDevToolsHoldStatus(false);
+    } else {
+      startDevToolsHoldHelper();
+      showDevToolsHoldStatus(true);
+    }
+  }
+
+  function onDevToolsHoldShortcut(event) {
+    // Manual, per-page toggle. OFF again automatically after a reload.
+    if (
+      event.ctrlKey &&
+      event.shiftKey &&
+      !event.altKey &&
+      (event.code === "KeyH" || String(event.key).toLowerCase() === "h")
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleDevToolsHoldHelper();
+    }
+  }
+
   function isContextDeadError(err) {
     const msg = String(err?.message || err || "").toLowerCase();
     return msg.includes("extension context invalidated");
@@ -442,6 +535,14 @@
   function kill() {
     if (isDead) return;
     isDead = true;
+
+    try {
+      const instance = globalThis[BSS_INSTANCE_KEY];
+      if (instance) {
+        instance.active = false;
+        instance.stoppedAt = Date.now();
+      }
+    } catch {}
     clearTimeout(applyTimer);
 
     if (observer) {
@@ -450,11 +551,20 @@
     }
 
     stopDevToolsHoldHelper();
+    document.removeEventListener("keydown", onDevToolsHoldShortcut, true);
 
     cleanupRuntime(savedRuntime);
     cleanupRuntime(previewRuntime);
     savedRuntime = null;
     previewRuntime = null;
+
+    try { stopUserScript("saved"); } catch {}
+    try { stopUserScript("preview"); } catch {}
+
+    clearAllBamaIconOverlays();
+    try { iconResizeObserver?.disconnect(); } catch {}
+    iconResizeObserver = null;
+    resetIconBitmapCache();
   }
 
   function contextAlive() {
@@ -475,9 +585,31 @@
     return styleEl;
   }
 
+  function ensureIconHelperStyle() {
+    const id = "bama-site-styler-icon-helper-style";
+    let styleEl = document.getElementById(id);
+    if (!styleEl) {
+      styleEl = document.createElement("style");
+      styleEl.id = id;
+      styleEl.textContent = `
+        [data-bss-icon-host][data-bss-icon-needs-position] {
+          position: relative;
+        }
+        [data-bss-icon-overlay] {
+          box-sizing: border-box !important;
+        }
+      `;
+      (document.head || document.documentElement).appendChild(styleEl);
+    }
+    return styleEl;
+  }
+
   function setStyleCss(id, css) {
     const styleEl = ensureStyleTag(id);
-    styleEl.textContent = css || "";
+    const nextCss = css || "";
+    if (styleEl.textContent !== nextCss) {
+      styleEl.textContent = nextCss;
+    }
   }
 
   function clearStyleCss(id) {
@@ -676,6 +808,626 @@
     return out.join("\n");
   }
 
+  /* =========================================================
+     BAMA REPLACEMENT ICON ENGINE
+     ---------------------------------------------------------
+     Use this valid CSS custom property inside any normal rule:
+
+       --bama-icon: "star-off";
+
+     Optional helpers:
+       --bama-icon-fit: contain | cover | stretch;
+       --bama-icon-padding: 2px;
+       --bama-icon-opacity: 1;
+       --bama-icon-z: 10;
+
+     The CSS itself remains valid. We read the selector + icon name, then
+     render the stored image into a canvas overlay. The page does not load
+     an external image URL, which makes the replacement far more resistant
+     to Content-Security-Policy and image-hotlink blocking.
+     ========================================================= */
+
+  function getRawSiteCss(layout, siteData) {
+    const parts = [];
+    const sections = normalizeLayoutSections(layout);
+    const cssBySection = normalizeSiteCssBySection(siteData || {});
+
+    for (const section of sections) {
+      const css = cssBySection[section.id] || "";
+      if (String(css).trim()) parts.push(String(css));
+    }
+
+    return parts.join("\n\n");
+  }
+
+  function readBamaIconDeclaration(body, propName) {
+    const escaped = String(propName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = String(body || "").match(new RegExp(`${escaped}\\s*:\\s*([^;}]*)`, "i"));
+    if (!match) return "";
+    return String(match[1] || "")
+      .replace(/\s*!important\s*$/i, "")
+      .trim();
+  }
+
+  function unquoteCssValue(value) {
+    let out = String(value || "").trim();
+    if (
+      out.length >= 2 &&
+      ((out.startsWith('"') && out.endsWith('"')) ||
+        (out.startsWith("'") && out.endsWith("'")))
+    ) {
+      out = out.slice(1, -1);
+    }
+    return out.trim();
+  }
+
+  function parseBamaIconNumber(value, fallback, { min = -Infinity, max = Infinity } = {}) {
+    const n = Number.parseFloat(String(value || "").replace(/px$/i, "").trim());
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  }
+
+  function extractBamaIconRules(cssText) {
+    const source = String(cssText || "");
+    if (!source.includes("--bama-icon")) return [];
+
+    const rules = [];
+    let i = 0;
+    const len = source.length;
+
+    function skipWhitespaceAndComments() {
+      while (i < len) {
+        if (/\s/.test(source[i])) {
+          i += 1;
+          continue;
+        }
+        if (source[i] === "/" && source[i + 1] === "*") {
+          i += 2;
+          while (i < len && !(source[i - 1] === "*" && source[i] === "/")) i += 1;
+          if (i < len) i += 1;
+          continue;
+        }
+        break;
+      }
+    }
+
+    while (i < len) {
+      skipWhitespaceAndComments();
+      if (i >= len) break;
+
+      const selectorStart = i;
+      let quote = "";
+      let parenDepth = 0;
+
+      while (i < len) {
+        const ch = source[i];
+
+        if (quote) {
+          if (ch === "\\") {
+            i += 2;
+            continue;
+          }
+          if (ch === quote) quote = "";
+          i += 1;
+          continue;
+        }
+
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          i += 1;
+          continue;
+        }
+
+        if (ch === "(") parenDepth += 1;
+        else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+        else if (ch === "{" && parenDepth === 0) break;
+
+        i += 1;
+      }
+
+      if (i >= len) break;
+
+      const selector = source.slice(selectorStart, i).trim();
+      i += 1;
+      const bodyStart = i;
+      let depth = 1;
+      quote = "";
+
+      while (i < len && depth > 0) {
+        const ch = source[i];
+
+        if (quote) {
+          if (ch === "\\") {
+            i += 2;
+            continue;
+          }
+          if (ch === quote) quote = "";
+          i += 1;
+          continue;
+        }
+
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          i += 1;
+          continue;
+        }
+
+        if (ch === "/" && source[i + 1] === "*") {
+          i += 2;
+          while (i < len && !(source[i - 1] === "*" && source[i] === "/")) i += 1;
+          if (i < len) i += 1;
+          continue;
+        }
+
+        if (ch === "{") depth += 1;
+        else if (ch === "}") depth -= 1;
+        i += 1;
+      }
+
+      const body = source.slice(bodyStart, Math.max(bodyStart, i - 1));
+      if (!selector || selector.startsWith("@")) continue;
+
+      const rawName = unquoteCssValue(readBamaIconDeclaration(body, "--bama-icon"));
+      if (!rawName || /^(none|off|false)$/i.test(rawName)) continue;
+
+      const fitRaw = unquoteCssValue(readBamaIconDeclaration(body, "--bama-icon-fit")).toLowerCase();
+      const fit = ["contain", "cover", "stretch"].includes(fitRaw) ? fitRaw : "contain";
+      const padding = parseBamaIconNumber(
+        readBamaIconDeclaration(body, "--bama-icon-padding"),
+        0,
+        { min: 0, max: 200 }
+      );
+      const opacity = parseBamaIconNumber(
+        readBamaIconDeclaration(body, "--bama-icon-opacity"),
+        1,
+        { min: 0, max: 1 }
+      );
+      const zIndex = Math.round(
+        parseBamaIconNumber(readBamaIconDeclaration(body, "--bama-icon-z"), 10, {
+          min: -2147483648,
+          max: 2147483647
+        })
+      );
+
+      rules.push({
+        selector,
+        iconName: rawName,
+        fit,
+        padding,
+        opacity,
+        zIndex
+      });
+    }
+
+    return rules;
+  }
+
+  function normalizeIconLibrary(rawLibrary) {
+    if (!rawLibrary) return {};
+
+    if (Array.isArray(rawLibrary)) {
+      const out = {};
+      for (const item of rawLibrary) {
+        const name = String(item?.name || item?.id || "").trim();
+        if (name) out[name] = item;
+      }
+      return out;
+    }
+
+    return typeof rawLibrary === "object" ? rawLibrary : {};
+  }
+
+  function resolveIconEntry(iconName) {
+    const library = normalizeIconLibrary(currentIconLibrary);
+    const wanted = String(iconName || "").trim();
+    if (!wanted) return null;
+
+    let entry = library[wanted];
+    if (entry == null) {
+      const lower = wanted.toLowerCase();
+      const key = Object.keys(library).find(name => name.toLowerCase() === lower);
+      if (key) entry = library[key];
+    }
+
+    if (typeof entry === "string") {
+      return entry.startsWith("data:") ? { name: wanted, dataUrl: entry } : null;
+    }
+
+    const dataUrl = String(entry?.dataUrl || entry?.data || entry?.src || "").trim();
+    if (!dataUrl.startsWith("data:")) return null;
+
+    return {
+      ...entry,
+      name: String(entry?.name || wanted),
+      dataUrl
+    };
+  }
+
+  function canContainIconCanvas(node) {
+    if (!(node instanceof Element)) return false;
+    if (node instanceof SVGElement) return false;
+    const tag = String(node.tagName || "").toUpperCase();
+    return !new Set([
+      "AREA", "BASE", "BR", "COL", "EMBED", "HR", "IMG", "INPUT", "LINK",
+      "META", "PARAM", "SOURCE", "TRACK", "WBR"
+    ]).has(tag);
+  }
+
+  function getIconHost(node) {
+    if (!(node instanceof Element)) return null;
+    if (canContainIconCanvas(node)) return node;
+    return node.parentElement || null;
+  }
+
+  function collectBamaIconAssignments(cssText) {
+    const assignments = new Map();
+    const rules = extractBamaIconRules(cssText);
+
+    for (const rule of rules) {
+      let nodes = [];
+      try {
+        nodes = Array.from(document.querySelectorAll(rule.selector));
+      } catch {
+        continue;
+      }
+
+      for (const node of nodes) {
+        const hostEl = getIconHost(node);
+        if (!hostEl) continue;
+        assignments.set(hostEl, { ...rule, target: node, host: hostEl });
+      }
+    }
+
+    return assignments;
+  }
+
+  // Prefer the browser's parsed CSSOM for icon rules. This is more reliable
+  // than re-parsing a large user stylesheet ourselves and automatically handles
+  // :has(), comma selectors, @media/@supports nesting, comments, and other
+  // modern CSS that Bama Site Styler already applies successfully.
+  function collectBamaIconAssignmentsFromStyleTag(styleId) {
+    const assignments = new Map();
+    const styleEl = document.getElementById(styleId);
+    const sheet = styleEl?.sheet;
+    if (!sheet) return assignments;
+
+    function addStyleRule(rule) {
+      const selector = String(rule?.selectorText || '').trim();
+      const style = rule?.style;
+      if (!selector || !style) return;
+
+      const rawName = unquoteCssValue(style.getPropertyValue('--bama-icon'));
+      if (!rawName || /^(none|off|false)$/i.test(rawName)) return;
+
+      const fitRaw = unquoteCssValue(style.getPropertyValue('--bama-icon-fit')).toLowerCase();
+      const assignment = {
+        selector,
+        iconName: rawName,
+        fit: ['contain', 'cover', 'stretch'].includes(fitRaw) ? fitRaw : 'contain',
+        padding: parseBamaIconNumber(style.getPropertyValue('--bama-icon-padding'), 0, { min: 0, max: 200 }),
+        opacity: parseBamaIconNumber(style.getPropertyValue('--bama-icon-opacity'), 1, { min: 0, max: 1 }),
+        zIndex: Math.round(parseBamaIconNumber(style.getPropertyValue('--bama-icon-z'), 10, {
+          min: -2147483648,
+          max: 2147483647
+        }))
+      };
+
+      let nodes = [];
+      try {
+        nodes = Array.from(document.querySelectorAll(selector));
+      } catch {
+        return;
+      }
+
+      for (const node of nodes) {
+        const hostEl = getIconHost(node);
+        if (!hostEl) continue;
+        assignments.set(hostEl, { ...assignment, target: node, host: hostEl });
+      }
+    }
+
+    function walkRules(ruleList) {
+      if (!ruleList) return;
+      for (const rule of Array.from(ruleList)) {
+        if (rule?.selectorText && rule?.style) addStyleRule(rule);
+        try {
+          if (rule?.cssRules?.length) walkRules(rule.cssRules);
+        } catch {}
+      }
+    }
+
+    try {
+      walkRules(sheet.cssRules);
+    } catch {}
+
+    return assignments;
+  }
+
+  function mergeBamaIconAssignments(primary, fallback) {
+    const merged = new Map(fallback || []);
+    for (const [hostEl, assignment] of primary || []) {
+      merged.set(hostEl, assignment);
+    }
+    return merged;
+  }
+
+  function resetIconBitmapCache() {
+    for (const promise of iconBitmapCache.values()) {
+      Promise.resolve(promise)
+        .then(bitmap => {
+          try { bitmap?.close?.(); } catch {}
+        })
+        .catch(() => {});
+    }
+    iconBitmapCache.clear();
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    const source = String(dataUrl || "");
+    const comma = source.indexOf(",");
+    if (comma < 0 || !source.startsWith("data:")) throw new Error("Invalid icon data URL");
+
+    const meta = source.slice(5, comma);
+    const payload = source.slice(comma + 1);
+    const isBase64 = /;base64(?:;|$)/i.test(meta);
+    const mimeType = (meta.split(";")[0] || "application/octet-stream").trim();
+
+    if (isBase64) {
+      const binary = atob(payload.replace(/\s+/g, ""));
+      const bytes = new Uint8Array(binary.length);
+      for (let j = 0; j < binary.length; j += 1) bytes[j] = binary.charCodeAt(j);
+      return new Blob([bytes], { type: mimeType });
+    }
+
+    return new Blob([decodeURIComponent(payload)], { type: mimeType });
+  }
+
+  async function imageBitmapFromDataUrl(dataUrl) {
+    const key = String(dataUrl || "");
+    if (!key) throw new Error("Missing icon data");
+    if (iconBitmapCache.has(key)) return iconBitmapCache.get(key);
+
+    const promise = (async () => {
+      const blob = dataUrlToBlob(key);
+      try {
+        return await createImageBitmap(blob);
+      } catch (firstError) {
+        const blobUrl = URL.createObjectURL(blob);
+        try {
+          const image = new Image();
+          image.decoding = "async";
+          image.src = blobUrl;
+          if (typeof image.decode === "function") await image.decode();
+          else {
+            await new Promise((resolve, reject) => {
+              image.onload = resolve;
+              image.onerror = reject;
+            });
+          }
+          return await createImageBitmap(image);
+        } finally {
+          URL.revokeObjectURL(blobUrl);
+        }
+      }
+    })();
+
+    iconBitmapCache.set(key, promise);
+    promise.catch(() => {
+      if (iconBitmapCache.get(key) === promise) iconBitmapCache.delete(key);
+    });
+    return promise;
+  }
+
+  function ensureIconResizeObserver() {
+    if (iconResizeObserver || typeof ResizeObserver !== "function") return;
+
+    iconResizeObserver = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        const state = iconOverlayStates.get(entry.target);
+        if (state) void drawBamaIconState(state);
+      }
+    });
+  }
+
+  function removeBamaIconOverlay(hostEl) {
+    const state = iconOverlayStates.get(hostEl);
+    if (!state) return;
+
+    try { iconResizeObserver?.unobserve(hostEl); } catch {}
+    try { state.canvas?.remove(); } catch {}
+
+    hostEl.removeAttribute("data-bss-icon-host");
+    hostEl.removeAttribute("data-bss-icon-needs-position");
+    iconOverlayStates.delete(hostEl);
+  }
+
+  function ensureBamaIconOverlay(hostEl) {
+    let state = iconOverlayStates.get(hostEl);
+    if (state?.canvas?.isConnected) return state;
+
+    if (state) removeBamaIconOverlay(hostEl);
+
+    const canvas = document.createElement("canvas");
+    canvas.setAttribute("data-bss-icon-overlay", "");
+    canvas.setAttribute("aria-hidden", "true");
+    Object.assign(canvas.style, {
+      position: "absolute",
+      inset: "0",
+      width: "100%",
+      height: "100%",
+      display: "block",
+      pointerEvents: "none",
+      margin: "0",
+      padding: "0",
+      border: "0",
+      background: "transparent"
+    });
+
+    hostEl.setAttribute("data-bss-icon-host", "");
+    try {
+      if (getComputedStyle(hostEl).position === "static") {
+        hostEl.setAttribute("data-bss-icon-needs-position", "");
+      }
+    } catch {}
+
+    try {
+      hostEl.appendChild(canvas);
+    } catch {
+      return null;
+    }
+
+    state = {
+      host: hostEl,
+      canvas,
+      assignment: null,
+      iconEntry: null,
+      drawToken: 0
+    };
+
+    iconOverlayStates.set(hostEl, state);
+    ensureIconResizeObserver();
+    try { iconResizeObserver?.observe(hostEl); } catch {}
+    return state;
+  }
+
+  async function drawBamaIconState(state) {
+    if (!state?.host?.isConnected || !state?.canvas?.isConnected) return;
+    const assignment = state.assignment;
+    const iconEntry = state.iconEntry;
+    if (!assignment || !iconEntry?.dataUrl) return;
+
+    const token = ++state.drawToken;
+    const canvas = state.canvas;
+    const hostEl = state.host;
+
+    let width = Math.max(1, Math.round(hostEl.clientWidth || hostEl.getBoundingClientRect().width || 1));
+    let height = Math.max(1, Math.round(hostEl.clientHeight || hostEl.getBoundingClientRect().height || 1));
+    const dpr = Math.max(1, Math.min(4, Number(window.devicePixelRatio) || 1));
+    const pixelWidth = Math.max(1, Math.round(width * dpr));
+    const pixelHeight = Math.max(1, Math.round(height * dpr));
+
+    if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+    if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+    canvas.style.zIndex = String(assignment.zIndex ?? 10);
+    canvas.style.opacity = String(assignment.opacity ?? 1);
+
+    const ctx = canvas.getContext("2d", { alpha: true });
+    if (!ctx) return;
+    ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+
+    let bitmap;
+    try {
+      bitmap = await imageBitmapFromDataUrl(iconEntry.dataUrl);
+    } catch (err) {
+      if (token === state.drawToken) {
+        console.warn(`[Bama Site Styler] Could not render icon "${assignment.iconName}".`, err);
+      }
+      return;
+    }
+
+    if (token !== state.drawToken || !state.canvas?.isConnected) return;
+
+    const padding = Math.max(0, Number(assignment.padding) || 0) * dpr;
+    const availW = Math.max(1, pixelWidth - padding * 2);
+    const availH = Math.max(1, pixelHeight - padding * 2);
+    const sourceW = Math.max(1, Number(bitmap.width) || 1);
+    const sourceH = Math.max(1, Number(bitmap.height) || 1);
+
+    let drawW = availW;
+    let drawH = availH;
+
+    if (assignment.fit !== "stretch") {
+      const scale = assignment.fit === "cover"
+        ? Math.max(availW / sourceW, availH / sourceH)
+        : Math.min(availW / sourceW, availH / sourceH);
+      drawW = sourceW * scale;
+      drawH = sourceH * scale;
+    }
+
+    const x = (pixelWidth - drawW) / 2;
+    const y = (pixelHeight - drawH) / 2;
+    ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+    ctx.drawImage(bitmap, x, y, drawW, drawH);
+  }
+
+  function renderBamaIconOverlays() {
+    const desired = new Map(savedIconAssignments);
+    for (const [hostEl, assignment] of previewIconAssignments) {
+      desired.set(hostEl, assignment);
+    }
+
+    for (const [hostEl] of Array.from(iconOverlayStates.entries())) {
+      if (!hostEl.isConnected || !desired.has(hostEl)) {
+        removeBamaIconOverlay(hostEl);
+      }
+    }
+
+    for (const [hostEl, assignment] of desired) {
+      if (!hostEl?.isConnected) continue;
+      const iconEntry = resolveIconEntry(assignment.iconName);
+      if (!iconEntry) {
+        removeBamaIconOverlay(hostEl);
+        try { hostEl.setAttribute("data-bss-icon-missing", String(assignment.iconName || "")); } catch {}
+        continue;
+      }
+
+      try { hostEl.removeAttribute("data-bss-icon-missing"); } catch {}
+      const state = ensureBamaIconOverlay(hostEl);
+      if (!state) continue;
+
+      const previousName = state.assignment?.iconName || "";
+      const previousData = state.iconEntry?.dataUrl || "";
+      const previousOptions = state.assignment
+        ? `${state.assignment.fit}|${state.assignment.padding}|${state.assignment.opacity}|${state.assignment.zIndex}`
+        : "";
+      const nextOptions = `${assignment.fit}|${assignment.padding}|${assignment.opacity}|${assignment.zIndex}`;
+
+      state.assignment = assignment;
+      state.iconEntry = iconEntry;
+
+      if (
+        previousName !== assignment.iconName ||
+        previousData !== iconEntry.dataUrl ||
+        previousOptions !== nextOptions ||
+        !state.canvas.width ||
+        !state.canvas.height
+      ) {
+        void drawBamaIconState(state);
+      }
+    }
+  }
+
+  function applySavedBamaIcons(layout, siteData) {
+    const enabled = !!siteData && siteData.enabled !== false;
+    if (!enabled) {
+      savedIconAssignments = new Map();
+      renderBamaIconOverlays();
+      return;
+    }
+
+    // CSSOM is authoritative because it is exactly what Chrome parsed/applied.
+    // Keep the original raw-CSS parser as a fallback for unusual environments.
+    const cssomAssignments = collectBamaIconAssignmentsFromStyleTag(SAVED_STYLE_ID);
+    const rawAssignments = collectBamaIconAssignments(getRawSiteCss(layout, siteData));
+    savedIconAssignments = mergeBamaIconAssignments(cssomAssignments, rawAssignments);
+    renderBamaIconOverlays();
+  }
+
+  function applyPreviewBamaIcons() {
+    const cssomAssignments = collectBamaIconAssignmentsFromStyleTag(PREVIEW_STYLE_ID);
+    const rawAssignments = collectBamaIconAssignments(previewCssText || "");
+    previewIconAssignments = mergeBamaIconAssignments(cssomAssignments, rawAssignments);
+    renderBamaIconOverlays();
+  }
+
+  function clearAllBamaIconOverlays() {
+    savedIconAssignments = new Map();
+    previewIconAssignments = new Map();
+    for (const hostEl of Array.from(iconOverlayStates.keys())) {
+      removeBamaIconOverlay(hostEl);
+    }
+  }
+
   function buildSavedCss(layout, siteData, rules) {
     const parts = [];
     const sections = normalizeLayoutSections(layout);
@@ -747,6 +1499,102 @@
     }
   }
 
+  function normalizeLinkedMatchLines(siteData) {
+    const raw = siteData?.urlMatches
+      ?? siteData?.linkedUrls
+      ?? siteData?.extraLinkedUrls
+      ?? siteData?.urlMatchesText
+      ?? siteData?.linkedHosts
+      ?? "";
+
+    const values = Array.isArray(raw) ? raw : String(raw || "").split(/\r?\n/);
+    return values
+      .map(value => String(value || "").trim())
+      .filter(Boolean);
+  }
+
+  function normalizeHostForMatch(value) {
+    return String(value || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^www\./, "");
+  }
+
+  function getLinkedMatchScore(ruleText) {
+    let rule = String(ruleText || "").trim();
+    if (!rule) return -1;
+
+    const pageUrl = new URL(location.href);
+    const pageHost = normalizeHostForMatch(pageUrl.hostname);
+    const pagePath = `${pageUrl.pathname || "/"}${pageUrl.search || ""}`;
+
+    // Allow comments in the Extra Linked URLs box.
+    if (rule.startsWith("#") || rule.startsWith("//")) return -1;
+
+    // Wildcard host, such as *.example.com or *.example.com/products
+    if (rule.startsWith("*.")) {
+      const withoutWildcard = rule.slice(2);
+      const slash = withoutWildcard.indexOf("/");
+      const rawHost = slash === -1 ? withoutWildcard : withoutWildcard.slice(0, slash);
+      const wantedPath = slash === -1 ? "" : withoutWildcard.slice(slash);
+      const wantedHost = normalizeHostForMatch(rawHost);
+
+      if (!wantedHost) return -1;
+      const hostMatches = pageHost === wantedHost || pageHost.endsWith(`.${wantedHost}`);
+      if (!hostMatches) return -1;
+      if (wantedPath && !pagePath.startsWith(wantedPath)) return -1;
+
+      return wantedPath ? 7000 + wantedPath.length : 3000 + wantedHost.length;
+    }
+
+    // A plain hostname/path is easier to type, so temporarily give it a
+    // scheme and parse it as a URL. Full http:// and https:// URLs also work.
+    let parsed = null;
+    try {
+      parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(rule) ? rule : `https://${rule}`);
+    } catch {
+      return -1;
+    }
+
+    const wantedHost = normalizeHostForMatch(parsed.hostname);
+    if (!wantedHost || pageHost !== wantedHost) return -1;
+
+    let wantedPath = parsed.pathname || "/";
+    const hasExplicitPath = wantedPath !== "/" || !!parsed.search;
+
+    if (hasExplicitPath) {
+      const wanted = `${wantedPath}${parsed.search || ""}`;
+      if (!pagePath.startsWith(wanted)) return -1;
+      return 10000 + wanted.length;
+    }
+
+    return 5000 + wantedHost.length;
+  }
+
+  function findSiteDataForCurrentPage(allSites) {
+    if (!allSites || typeof allSites !== "object") return null;
+
+    // A site's own saved style always wins over a linked style.
+    if (allSites[host]) return allSites[host];
+
+    let bestSiteData = null;
+    let bestScore = -1;
+
+    for (const siteData of Object.values(allSites)) {
+      if (!siteData || typeof siteData !== "object") continue;
+
+      for (const rule of normalizeLinkedMatchLines(siteData)) {
+        const score = getLinkedMatchScore(rule);
+        if (score > bestScore) {
+          bestScore = score;
+          bestSiteData = siteData;
+        }
+      }
+    }
+
+    return bestSiteData;
+  }
+
   async function getAllData() {
     if (isDead) return null;
     if (!contextAlive()) {
@@ -755,10 +1603,22 @@
     }
 
     try {
-      const result = await chrome.storage.local.get([SITE_STORAGE_KEY, GLOBAL_LAYOUT_KEY]);
+      const keys = [SITE_STORAGE_KEY, GLOBAL_LAYOUT_KEY];
+      if (!iconLibraryLoaded) keys.push(ICON_LIBRARY_KEY);
+
+      const result = await chrome.storage.local.get(keys);
       const allSites = result[SITE_STORAGE_KEY] || {};
-      const siteData = allSites[host] || null;
+      const siteData = findSiteDataForCurrentPage(allSites);
       const layout = result[GLOBAL_LAYOUT_KEY] || null;
+
+      if (!iconLibraryLoaded && Object.prototype.hasOwnProperty.call(result, ICON_LIBRARY_KEY)) {
+        currentIconLibrary = normalizeIconLibrary(result[ICON_LIBRARY_KEY] || {});
+        iconLibraryLoaded = true;
+      } else if (!iconLibraryLoaded) {
+        currentIconLibrary = {};
+        iconLibraryLoaded = true;
+      }
+
       return { siteData, layout };
     } catch (err) {
       if (isContextDeadError(err)) {
@@ -987,38 +1847,69 @@
     return api;
   }
 
-  function runUserScript(source, runtime, options = {}) {
-    cleanupRuntime(runtime);
-    if (!source || !String(source).trim()) return runtime;
-
-    const api = buildScriptApi(runtime);
-    const $ = options.useDollar !== false ? api.$ : undefined;
-    const $$ = api.$$;
+  function sendUserScriptMessage(payload) {
+    if (!contextAlive()) return;
 
     try {
-      const fn = new Function("$", "$$", "api", source);
-      fn($, $$, api);
+      const result = chrome.runtime.sendMessage({
+        type: "BSS_USER_SCRIPT",
+        ...payload
+      });
+
+      Promise.resolve(result)
+        .then(response => {
+          if (response?.ok) {
+            userScriptsWarningShown = false;
+            return;
+          }
+
+          if (response?.error === "BSS_USER_SCRIPTS_DISABLED") {
+            if (!userScriptsWarningShown) {
+              userScriptsWarningShown = true;
+              console.error(
+                "[Bama Site Styler] Site Script is enabled, but Chrome's Allow User Scripts permission is OFF. " +
+                "Open chrome://extensions â†’ Bama Site Styler â†’ Details â†’ enable Allow User Scripts, then reload this page."
+              );
+            }
+            return;
+          }
+
+          if (response?.message) {
+            console.error("[Bama Site Styler] Site Script engine error:", response.message);
+          }
+        })
+        .catch(err => {
+          if (!isContextDeadError(err)) {
+            console.error("[Bama Site Styler] Site Script message failed:", err);
+          }
+        });
     } catch (err) {
-      console.error("[Bama Site Styler] Script error:", err);
+      if (!isContextDeadError(err)) {
+        console.error("[Bama Site Styler] Site Script message failed:", err);
+      }
+    }
+  }
+
+  function stopUserScript(runtimeKey) {
+    sendUserScriptMessage({
+      action: "cleanup",
+      runtimeKey
+    });
+  }
+
+  function runUserScript(source, runtime, options = {}) {
+    if (!source || !String(source).trim()) {
+      stopUserScript(runtime?.label || "saved");
+      return runtime;
     }
 
-    if (options.watchDom !== false) {
-      const obs = new MutationObserver(() => {
-        try {
-          const fn = new Function("$", "$$", "api", source);
-          fn($, $$, api);
-        } catch (err) {
-          console.error("[Bama Site Styler] Script observer error:", err);
-        }
-      });
-
-      obs.observe(document.documentElement, {
-        subtree: true,
-        childList: true,
-        attributes: true
-      });
-      runtime.observer = obs;
-    }
+    sendUserScriptMessage({
+      action: "run",
+      runtimeKey: runtime?.label || "saved",
+      source: String(source),
+      useDollar: options.useDollar !== false,
+      watchDom: options.watchDom === true
+    });
 
     return runtime;
   }
@@ -1028,7 +1919,7 @@
       source: String(siteData?.domScript || ""),
       enabled: !!siteData?.scriptEnabled,
       useDollar: siteData?.scriptUseDollar !== false,
-      watchDom: siteData?.scriptWatchDom !== false
+      watchDom: siteData?.scriptWatchDom === true
     };
   }
 
@@ -1039,6 +1930,8 @@
     if (!enabled) {
       clearStyleCss(SAVED_STYLE_ID);
       clearManagedClasses(SAVED_RULE_ATTR, "bss-rule-");
+      savedIconAssignments = new Map();
+      renderBamaIconOverlays();
       cleanupRuntime(savedRuntime);
       savedRuntime = null;
       return;
@@ -1049,6 +1942,7 @@
 
     clearManagedClasses(SAVED_RULE_ATTR, "bss-rule-");
     applyTextRules(savedRules, SAVED_RULE_ATTR);
+    applySavedBamaIcons(layout, siteData);
   }
 
   function applyPreviewLayer() {
@@ -1061,6 +1955,8 @@
     if (previewRules.length) {
       applyTextRules(previewRules, PREVIEW_RULE_ATTR);
     }
+
+    applyPreviewBamaIcons();
   }
 
   function applySavedScript(siteData) {
@@ -1069,7 +1965,10 @@
     cleanupRuntime(savedRuntime);
     savedRuntime = null;
 
-    if (!siteData || siteData.enabled === false || !cfg.enabled || !cfg.source.trim()) return;
+    if (!siteData || siteData.enabled === false || !cfg.enabled || !cfg.source.trim()) {
+      stopUserScript("saved");
+      return;
+    }
 
     savedRuntime = makeRuntime("saved");
     runUserScript(cfg.source, savedRuntime, {
@@ -1082,7 +1981,10 @@
     cleanupRuntime(previewRuntime);
     previewRuntime = null;
 
-    if (!previewScriptEnabled || !String(previewDomScript || "").trim()) return;
+    if (!previewScriptEnabled || !String(previewDomScript || "").trim()) {
+      stopUserScript("preview");
+      return;
+    }
 
     previewRuntime = makeRuntime("preview");
     runUserScript(previewDomScript, previewRuntime, {
@@ -1102,6 +2004,7 @@
     try {
       ensureStyleTag(SAVED_STYLE_ID);
       ensureStyleTag(PREVIEW_STYLE_ID);
+      ensureIconHelperStyle();
 
       const data = await getAllData();
       if (isDead) return;
@@ -1176,7 +2079,7 @@
         previewDomScript = String(msg?.domScript || "");
         previewScriptEnabled = !!msg?.scriptEnabled;
         previewScriptUseDollar = msg?.scriptUseDollar !== false;
-        previewScriptWatchDom = msg?.scriptWatchDom !== false;
+        previewScriptWatchDom = msg?.scriptWatchDom === true;
 
         applyPreviewLayer();
         applyPreviewScript();
@@ -1190,12 +2093,15 @@
         previewDomScript = "";
         previewScriptEnabled = false;
         previewScriptUseDollar = true;
-        previewScriptWatchDom = true;
+        previewScriptWatchDom = false;
 
         clearStyleCss(PREVIEW_STYLE_ID);
         clearManagedClasses(PREVIEW_RULE_ATTR, "bss-preview-rule-");
+        previewIconAssignments = new Map();
+        renderBamaIconOverlays();
         cleanupRuntime(previewRuntime);
         previewRuntime = null;
+        stopUserScript("preview");
 
         sendResponse?.({ ok: true });
         return false;
@@ -1206,10 +2112,13 @@
         clearStyleCss(PREVIEW_STYLE_ID);
         clearManagedClasses(SAVED_RULE_ATTR, "bss-rule-");
         clearManagedClasses(PREVIEW_RULE_ATTR, "bss-preview-rule-");
+        clearAllBamaIconOverlays();
         cleanupRuntime(savedRuntime);
         cleanupRuntime(previewRuntime);
         savedRuntime = null;
         previewRuntime = null;
+        stopUserScript("saved");
+        stopUserScript("preview");
 
         sendResponse?.({ ok: true });
         return false;
@@ -1225,7 +2134,14 @@
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (isDead) return;
       if (areaName !== "local") return;
-      if (!changes[SITE_STORAGE_KEY] && !changes[GLOBAL_LAYOUT_KEY]) return;
+
+      if (changes[ICON_LIBRARY_KEY]) {
+        currentIconLibrary = normalizeIconLibrary(changes[ICON_LIBRARY_KEY].newValue || {});
+        iconLibraryLoaded = true;
+        resetIconBitmapCache();
+      }
+
+      if (!changes[SITE_STORAGE_KEY] && !changes[GLOBAL_LAYOUT_KEY] && !changes[ICON_LIBRARY_KEY]) return;
       scheduleApply(150, true);
     });
   } catch {
@@ -1244,14 +2160,34 @@
 
     ensureStyleTag(SAVED_STYLE_ID);
     ensureStyleTag(PREVIEW_STYLE_ID);
+    ensureIconHelperStyle();
 
-    
-    void applyEverything({ rerunScripts: true });
-    startObserver();
+    // DevTools Freeze is handled by background.js.
+// Do NOT install the old page-level Ctrl+Shift+H handler.
+// Do NOT run the whole-page MutationObserver â€” it caused video stuttering.
+
+// document.addEventListener("keydown", onDevToolsHoldShortcut, true);
+
+void applyEverything({ rerunScripts: true });
+
+// startObserver(); // intentionally disabled for performance
   }
 
   try {
+    /*
+     * PERFORMANCE / FLASH-OF-UNSTYLED-CONTENT FIX
+     *
+     * manifest.json now loads this file at document_start. Apply the saved CSS
+     * immediately so the page is styled while it is being created. Site Script
+     * still waits for DOMContentLoaded, preserving the timing existing scripts
+     * were written for.
+     */
+    document.documentElement.classList.add(ROOT_SCOPE_CLASS);
+    ensureStyleTag(SAVED_STYLE_ID);
+    ensureStyleTag(PREVIEW_STYLE_ID);
+
     if (document.readyState === "loading") {
+      void applyEverything({ rerunScripts: false });
       document.addEventListener("DOMContentLoaded", init, { once: true });
     } else {
       init();
@@ -1261,400 +2197,3 @@
   }
 })();
 
-/* =========================================================
-   BAMA SITE STYLER - DEVTOOLS TRANSIENT UI HOLD
-   Keeps tooltips/popovers available for inspection.
-   ========================================================= */
-
-(() => {
-    const BSS_DEVTOOLS_HOLD_KEY = "bssDevToolsHoldEnabled";
-
-    document.addEventListener("keydown", event => {
-        if (event.repeat || !event.ctrlKey || !event.shiftKey || event.altKey || event.code !== "KeyH") return;
-
-        event.preventDefault();
-        event.stopPropagation();
-
-        const enabled = sessionStorage.getItem(BSS_DEVTOOLS_HOLD_KEY) === "1";
-        sessionStorage.setItem(BSS_DEVTOOLS_HOLD_KEY, enabled ? "0" : "1");
-
-        location.reload();
-    }, true);
-
-    // OFF by default. Ctrl+Shift+H toggles it for this tab.
-    if (sessionStorage.getItem(BSS_DEVTOOLS_HOLD_KEY) !== "1") return;
-
-    if (window.__bssDevToolsHoldInstalled) return;
-    window.__bssDevToolsHoldInstalled = true;
-
-    const HOLD_ATTR = "data-bss-devtools-held";
-    const MAX_AGE = 6000;
-
-    const SELECTOR = [
-        "#mouse-over-popover",
-        '[role="tooltip"]',
-        '[role="menu"]',
-        '[role="listbox"]',
-        '[role="dialog"]',
-        '[aria-modal="true"]',
-        "[data-popper-placement]",
-        "[data-radix-popper-content-wrapper]",
-        '[id*="tooltip" i]',
-        '[id*="popover" i]',
-        '[id*="popper" i]',
-        '[id*="mouse-over" i]',
-        '[class*="tooltip" i]',
-        '[class*="popover" i]',
-        '[class*="popper" i]',
-        ".MuiPopover-root",
-        ".MuiPopper-root"
-    ].join(",");
-
-    let snapshot = null;
-    let removedAt = 0;
-    let heldElement = null;
-    let scanTimer = null;
-
-    function isVisible(el) {
-        if (!(el instanceof Element)) return false;
-        if (el.hasAttribute(HOLD_ATTR)) return false;
-
-        try {
-            const style = getComputedStyle(el);
-            const rect = el.getBoundingClientRect();
-
-            return (
-                style.display !== "none" &&
-                style.visibility !== "hidden" &&
-                style.visibility !== "collapse" &&
-                parseFloat(style.opacity || "1") > 0 &&
-                rect.width > 1 &&
-                rect.height > 1
-            );
-        } catch {
-            return false;
-        }
-    }
-
-    function remember(el) {
-        if (!isVisible(el)) return;
-
-        try {
-            const rect = el.getBoundingClientRect();
-
-            snapshot = {
-                html: el.cloneNode(true),
-                left: rect.left,
-                top: rect.top,
-                width: rect.width,
-                height: rect.height
-            };
-
-            removedAt = 0;
-        } catch {}
-    }
-
-    function scan(root = document) {
-        const found = [];
-
-        try {
-            if (
-                root instanceof Element &&
-                root.matches(SELECTOR)
-            ) {
-                found.push(root);
-            }
-
-            if (root.querySelectorAll) {
-                found.push(
-                    ...root.querySelectorAll(SELECTOR)
-                );
-            }
-        } catch {
-            return;
-        }
-
-        /*
-         * MakerWorld's popover gets priority.
-         */
-        const makerWorldPopover = found.find(
-            el => el.id === "mouse-over-popover" && isVisible(el)
-        );
-
-        if (makerWorldPopover) {
-            remember(makerWorldPopover);
-            return;
-        }
-
-        for (const el of found) {
-            if (isVisible(el)) {
-                remember(el);
-            }
-        }
-    }
-
-    function scheduleScan() {
-        clearTimeout(scanTimer);
-
-        scanTimer = setTimeout(() => {
-            scan(document);
-        }, 0);
-    }
-
-    function clearHeld() {
-        if (!heldElement) return;
-
-        try {
-            heldElement.remove();
-        } catch {}
-
-        heldElement = null;
-    }
-
-    function holdLast() {
-        if (!snapshot) return;
-
-        if (
-            removedAt &&
-            Date.now() - removedAt > MAX_AGE
-        ) {
-            return;
-        }
-
-        clearHeld();
-
-        try {
-            const clone = snapshot.html.cloneNode(true);
-
-            clone.setAttribute(HOLD_ATTR, "true");
-            clone.removeAttribute("hidden");
-            clone.removeAttribute("inert");
-            clone.setAttribute("aria-hidden", "false");
-
-            const style = clone.style;
-
-            style.setProperty(
-                "display",
-                "block",
-                "important"
-            );
-
-            style.setProperty(
-                "visibility",
-                "visible",
-                "important"
-            );
-
-            style.setProperty(
-                "opacity",
-                "1",
-                "important"
-            );
-
-            style.setProperty(
-                "pointer-events",
-                "auto",
-                "important"
-            );
-
-            style.setProperty(
-                "position",
-                "fixed",
-                "important"
-            );
-
-            style.setProperty(
-                "left",
-                Math.max(0, snapshot.left) + "px",
-                "important"
-            );
-
-            style.setProperty(
-                "top",
-                Math.max(0, snapshot.top) + "px",
-                "important"
-            );
-
-            style.setProperty(
-                "right",
-                "auto",
-                "important"
-            );
-
-            style.setProperty(
-                "bottom",
-                "auto",
-                "important"
-            );
-
-            style.setProperty(
-                "width",
-                snapshot.width + "px",
-                "important"
-            );
-
-            style.setProperty(
-                "min-height",
-                snapshot.height + "px",
-                "important"
-            );
-
-            style.setProperty(
-                "max-height",
-                "none",
-                "important"
-            );
-
-            style.setProperty(
-                "transform",
-                "none",
-                "important"
-            );
-
-            style.setProperty(
-                "z-index",
-                "2147483646",
-                "important"
-            );
-
-            (document.body || document.documentElement)
-                .appendChild(clone);
-
-            heldElement = clone;
-
-        } catch {}
-    }
-
-    function containsTransient(node) {
-        if (!(node instanceof Element)) return false;
-        if (node.hasAttribute(HOLD_ATTR)) return false;
-
-        try {
-            if (node.matches(SELECTOR)) {
-                return true;
-            }
-
-            return !!node.querySelector(SELECTOR);
-
-        } catch {
-            return false;
-        }
-    }
-
-    const observer = new MutationObserver(records => {
-
-        for (const record of records) {
-
-            if (record.type === "childList") {
-
-                for (const added of record.addedNodes) {
-                    if (!(added instanceof Element)) continue;
-                    if (added.hasAttribute(HOLD_ATTR)) continue;
-
-                    scan(added);
-                }
-
-                for (const removed of record.removedNodes) {
-
-                    if (containsTransient(removed)) {
-                        removedAt = Date.now();
-                    }
-                }
-            }
-
-            if (
-                record.type === "attributes" &&
-                record.target instanceof Element
-            ) {
-                try {
-                    if (!record.target.matches(SELECTOR)) {
-                        continue;
-                    }
-
-                    if (isVisible(record.target)) {
-                        remember(record.target);
-                    } else {
-                        removedAt = Date.now();
-                    }
-
-                } catch {}
-            }
-        }
-    });
-
-    observer.observe(document.documentElement, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: [
-            "class",
-            "style",
-            "hidden",
-            "aria-hidden"
-        ]
-    });
-
-    /*
-     * Keep updating our copy while hovering around
-     * dynamic controls.
-     */
-    document.addEventListener(
-        "pointerover",
-        scheduleScan,
-        true
-    );
-
-    /*
-     * Here's the important part:
-     *
-     * The popup may ALREADY have disappeared by the time
-     * the mouse reaches DevTools. We remember the last one
-     * for several seconds and restore it here.
-     */
-    document.documentElement.addEventListener(
-        "mouseleave",
-        event => {
-            if (event.relatedTarget) return;
-
-            holdLast();
-        },
-        true
-    );
-
-    window.addEventListener(
-        "blur",
-        holdLast,
-        true
-    );
-
-    /*
-     * Coming back to the webpage releases our frozen copy.
-     */
-    document.documentElement.addEventListener(
-        "mouseenter",
-        clearHeld,
-        true
-    );
-
-    window.addEventListener(
-        "focus",
-        clearHeld,
-        true
-    );
-
-    /*
-     * ESC also removes anything we're holding.
-     */
-    document.addEventListener(
-        "keydown",
-        event => {
-            if (event.key === "Escape") {
-                clearHeld();
-            }
-        },
-        true
-    );
-
-    scan(document);
-
-})();

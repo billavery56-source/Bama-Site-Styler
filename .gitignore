@@ -4,3 +4,7 @@ node_modules/
 *.log
 Thumbs.db
 .DS_Store
+*.bak
+*.ps1
+Bama Site Styler Backups/
+_performance_fix_backup*/
