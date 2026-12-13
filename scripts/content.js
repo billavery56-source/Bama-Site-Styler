@@ -1,4 +1,4 @@
-﻿(() => {
+(() => {
   /* =========================================================
      SINGLE-INSTANCE GUARD
      ---------------------------------------------------------
@@ -83,6 +83,12 @@
 
   let savedRuntime = null;
   let previewRuntime = null;
+
+  // Cache the currently applied site/layout data so ordinary page DOM changes
+  // can refresh only dynamic BSS features (text rules + replacement icons)
+  // without rebuilding the entire saved/preview layer.
+  let activeSiteData = null;
+  let activeLayout = null;
   let userScriptsWarningShown = false;
 
   // Universal replacement-icon engine. Icons are stored in extension storage
@@ -532,9 +538,11 @@
     return msg.includes("extension context invalidated");
   }
 
-  function kill() {
+  function kill(options = {}) {
     if (isDead) return;
     isDead = true;
+
+    const skipUserScriptCleanup = options?.skipUserScriptCleanup === true;
 
     try {
       const instance = globalThis[BSS_INSTANCE_KEY];
@@ -558,8 +566,10 @@
     savedRuntime = null;
     previewRuntime = null;
 
-    try { stopUserScript("saved"); } catch {}
-    try { stopUserScript("preview"); } catch {}
+    if (!skipUserScriptCleanup) {
+      try { stopUserScript("saved"); } catch {}
+      try { stopUserScript("preview"); } catch {}
+    }
 
     clearAllBamaIconOverlays();
     try { iconResizeObserver?.disconnect(); } catch {}
@@ -595,8 +605,16 @@
         [data-bss-icon-host][data-bss-icon-needs-position] {
           position: relative;
         }
-        [data-bss-icon-overlay] {
+        [data-bss-icon-overlay],
+        [data-bss-icon-svg-overlay] {
           box-sizing: border-box !important;
+        }
+        [data-bss-icon-svg-overlay] > svg {
+          display: block !important;
+          width: 100% !important;
+          height: 100% !important;
+          max-width: 100% !important;
+          max-height: 100% !important;
         }
       `;
       (document.head || document.documentElement).appendChild(styleEl);
@@ -1182,6 +1200,53 @@
     return new Blob([decodeURIComponent(payload)], { type: mimeType });
   }
 
+  function svgTextFromDataUrl(dataUrl) {
+    const source = String(dataUrl || "");
+    const comma = source.indexOf(",");
+    if (comma < 0 || !/^data:image\/svg\+xml/i.test(source)) return "";
+
+    const meta = source.slice(5, comma);
+    const payload = source.slice(comma + 1);
+    if (/;base64(?:;|$)/i.test(meta)) {
+      try {
+        const binary = atob(payload.replace(/\s+/g, ""));
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        return new TextDecoder("utf-8").decode(bytes);
+      } catch {
+        return "";
+      }
+    }
+
+    try { return decodeURIComponent(payload); }
+    catch { return payload; }
+  }
+
+  function buildInlineSvg(dataUrl, fit = "contain") {
+    const svgText = svgTextFromDataUrl(dataUrl);
+    if (!svgText) return null;
+
+    try {
+      const doc = new DOMParser().parseFromString(svgText, "image/svg+xml");
+      if (doc.querySelector("parsererror")) return null;
+      const sourceSvg = doc.documentElement;
+      if (!sourceSvg || String(sourceSvg.localName).toLowerCase() !== "svg") return null;
+
+      const svg = document.importNode(sourceSvg, true);
+      svg.removeAttribute("width");
+      svg.removeAttribute("height");
+      svg.setAttribute("aria-hidden", "true");
+      svg.setAttribute("focusable", "false");
+      svg.setAttribute(
+        "preserveAspectRatio",
+        fit === "stretch" ? "none" : fit === "cover" ? "xMidYMid slice" : "xMidYMid meet"
+      );
+      return svg;
+    } catch {
+      return null;
+    }
+  }
+
   async function imageBitmapFromDataUrl(dataUrl) {
     const key = String(dataUrl || "");
     if (!key) throw new Error("Missing icon data");
@@ -1235,6 +1300,7 @@
 
     try { iconResizeObserver?.unobserve(hostEl); } catch {}
     try { state.canvas?.remove(); } catch {}
+    try { state.svgOverlay?.remove(); } catch {}
 
     hostEl.removeAttribute("data-bss-icon-host");
     hostEl.removeAttribute("data-bss-icon-needs-position");
@@ -1263,6 +1329,22 @@
       background: "transparent"
     });
 
+    const svgOverlay = document.createElement("span");
+    svgOverlay.setAttribute("data-bss-icon-svg-overlay", "");
+    svgOverlay.setAttribute("aria-hidden", "true");
+    Object.assign(svgOverlay.style, {
+      position: "absolute",
+      inset: "0",
+      width: "100%",
+      height: "100%",
+      display: "none",
+      pointerEvents: "none",
+      margin: "0",
+      padding: "0",
+      border: "0",
+      background: "transparent"
+    });
+
     hostEl.setAttribute("data-bss-icon-host", "");
     try {
       if (getComputedStyle(hostEl).position === "static") {
@@ -1272,6 +1354,7 @@
 
     try {
       hostEl.appendChild(canvas);
+      hostEl.appendChild(svgOverlay);
     } catch {
       return null;
     }
@@ -1279,6 +1362,7 @@
     state = {
       host: hostEl,
       canvas,
+      svgOverlay,
       assignment: null,
       iconEntry: null,
       drawToken: 0
@@ -1298,7 +1382,44 @@
 
     const token = ++state.drawToken;
     const canvas = state.canvas;
+    const svgOverlay = state.svgOverlay;
     const hostEl = state.host;
+
+    const dataUrl = String(iconEntry.dataUrl || "");
+    const isSvg = /^data:image\/svg\+xml/i.test(dataUrl);
+
+    if (isSvg && svgOverlay) {
+      // Use the SVG data URL as a CSS background instead of inserting an <svg>.
+      // This is important because site CSS often hides the site's original SVG
+      // (for example `.some-icon svg { opacity: 0 }`). An inline replacement SVG
+      // would match that same selector and disappear too.
+      const padding = Math.max(0, Number(assignment.padding) || 0);
+
+      canvas.style.display = "none";
+      svgOverlay.style.display = "block";
+      svgOverlay.style.zIndex = String(assignment.zIndex ?? 10);
+      svgOverlay.style.opacity = String(assignment.opacity ?? 1);
+      svgOverlay.style.inset = `${padding}px`;
+      svgOverlay.style.width = "auto";
+      svgOverlay.style.height = "auto";
+      svgOverlay.style.padding = "0";
+      svgOverlay.style.backgroundImage = `url("${dataUrl.replace(/"/g, '%22')}")`;
+      svgOverlay.style.backgroundRepeat = "no-repeat";
+      svgOverlay.style.backgroundPosition = "center";
+      svgOverlay.style.backgroundSize = assignment.fit === "stretch"
+        ? "100% 100%"
+        : assignment.fit === "cover" ? "cover" : "contain";
+      svgOverlay.replaceChildren();
+      return;
+    }
+
+    if (svgOverlay) {
+      svgOverlay.style.display = "none";
+      svgOverlay.style.backgroundImage = "none";
+      svgOverlay.style.inset = "0";
+      svgOverlay.replaceChildren();
+    }
+    canvas.style.display = "block";
 
     let width = Math.max(1, Math.round(hostEl.clientWidth || hostEl.getBoundingClientRect().width || 1));
     let height = Math.max(1, Math.round(hostEl.clientHeight || hostEl.getBoundingClientRect().height || 1));
@@ -1517,18 +1638,21 @@
     return String(value || "")
       .trim()
       .toLowerCase()
-      .replace(/^www\./, "");
+      .replace(/^www\./, "")
+      .replace(/\.+$/, "");
   }
 
   function getLinkedMatchScore(ruleText) {
-    let rule = String(ruleText || "").trim();
+    let rule = String(ruleText || "")
+      .replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")
+      .trim();
     if (!rule) return -1;
 
     const pageUrl = new URL(location.href);
     const pageHost = normalizeHostForMatch(pageUrl.hostname);
     const pagePath = `${pageUrl.pathname || "/"}${pageUrl.search || ""}`;
 
-    // Allow comments in the Extra Linked URLs box.
+    // Allow comments in the Shared Style URLs / Hostnames box.
     if (rule.startsWith("#") || rule.startsWith("//")) return -1;
 
     // Wildcard host, such as *.example.com or *.example.com/products
@@ -1574,9 +1698,11 @@
   function findSiteDataForCurrentPage(allSites) {
     if (!allSites || typeof allSites !== "object") return null;
 
-    // A site's own saved style always wins over a linked style.
-    if (allSites[host]) return allSites[host];
-
+    // Explicit linked-site rules are authoritative. If a site is listed under
+    // another site's Shared Style URLs / Hostnames, it inherits that source
+    // site's styling even when the linked hostname already has its own saved
+    // BSS record. Removing the link immediately restores the hostname's own
+    // saved style.
     let bestSiteData = null;
     let bestScore = -1;
 
@@ -1592,7 +1718,10 @@
       }
     }
 
-    return bestSiteData;
+    if (bestSiteData) return bestSiteData;
+
+    // No explicit linked rule matched, so use the hostname's own saved style.
+    return allSites[host] || null;
   }
 
   async function getAllData() {
@@ -2012,6 +2141,9 @@
       const siteData = data?.siteData || null;
       const layout = data?.layout || null;
 
+      activeSiteData = siteData;
+      activeLayout = layout;
+
       document.documentElement.classList.add(ROOT_SCOPE_CLASS);
       applySavedLayer(siteData, layout);
       applyPreviewLayer();
@@ -2036,22 +2168,164 @@
     }, wait);
   }
 
+  /*________________________________________________________________________________________________________________________________________*/
+
+  /* mark: DYNAMIC PAGE REFRESH */
+
+  function refreshDynamicPageFeatures() {
+    if (isDead) return;
+
+    const siteData = activeSiteData;
+    const layout = activeLayout;
+
+    if (siteData && siteData.enabled !== false) {
+      const savedRules = parseTextRules(
+        siteData.textRules || "",
+        "bss-rule-"
+      );
+
+      if (savedRules.length) {
+        applyTextRules(
+          savedRules,
+          SAVED_RULE_ATTR
+        );
+      }
+
+      applySavedBamaIcons(
+        layout,
+        siteData
+      );
+    }
+
+    const previewRules = parseTextRules(
+      previewTextRulesText || "",
+      "bss-preview-rule-"
+    );
+
+    if (previewRules.length) {
+      applyTextRules(
+        previewRules,
+        PREVIEW_RULE_ATTR
+      );
+    }
+
+    applyPreviewBamaIcons();
+  }
+
+
+  /*________________________________________________________________________________________________________________________________________*/
+
+  /* mark: BSS OWNED MUTATION */
+
+  function isBssOwnedMutationNode(node) {
+    const element =
+      node instanceof Element
+        ? node
+        : node?.parentElement;
+
+    if (!element) {
+      return false;
+    }
+
+    if (
+      element.id === SAVED_STYLE_ID ||
+      element.id === PREVIEW_STYLE_ID ||
+      element.id === "bama-site-styler-icon-helper-style"
+    ) {
+      return true;
+    }
+
+    return !!element.closest?.(
+      [
+        "[data-bss-icon-overlay]",
+        "[data-bss-devtools-held]"
+      ].join(",")
+    );
+  }
+
+
+  /*________________________________________________________________________________________________________________________________________*/
+
+  /* mark: START OBSERVER */
+
   function startObserver() {
-    if (isDead || !document.documentElement) return;
+    if (
+      isDead ||
+      !document.documentElement
+    ) {
+      return;
+    }
 
-    if (observer) observer.disconnect();
+    if (observer) {
+      observer.disconnect();
+    }
 
-    observer = new MutationObserver(records => {
-      if (isDead) return;
-      
-      scheduleApply(150, false);
-    });
+    observer =
+      new MutationObserver(records => {
+        if (isDead) {
+          return;
+        }
 
-    observer.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-      characterData: true
-    });
+        const hasRealPageMutation =
+          records.some(record => {
+            if (
+              isBssOwnedMutationNode(
+                record.target
+              )
+            ) {
+              return false;
+            }
+
+            const changedNodes = [
+              ...Array.from(
+                record.addedNodes || []
+              ),
+              ...Array.from(
+                record.removedNodes || []
+              )
+            ];
+
+            if (changedNodes.length) {
+              return changedNodes.some(
+                node =>
+                  !isBssOwnedMutationNode(
+                    node
+                  )
+              );
+            }
+
+            return (
+              record.type ===
+              "characterData"
+            );
+          });
+
+        if (!hasRealPageMutation) {
+          return;
+        }
+
+        clearTimeout(
+          applyTimer
+        );
+
+        applyTimer =
+          setTimeout(() => {
+            if (isDead) {
+              return;
+            }
+
+            refreshDynamicPageFeatures();
+          }, 180);
+      });
+
+    observer.observe(
+      document.documentElement,
+      {
+        childList: true,
+        subtree: true,
+        characterData: true
+      }
+    );
   }
 
   try {
@@ -2148,8 +2422,11 @@
     kill();
   }
 
-  window.addEventListener("pagehide", kill);
-  window.addEventListener("beforeunload", kill);
+  // The page and its USER_SCRIPT world are destroyed automatically during
+  // navigation/unload. Do not send a cleanup request at that point because the
+  // frame may disappear between sendMessage() and userScripts.execute().
+  window.addEventListener("pagehide", () => kill({ skipUserScriptCleanup: true }));
+  window.addEventListener("beforeunload", () => kill({ skipUserScriptCleanup: true }));
 
   function init() {
     if (isDead) return;
@@ -2196,4 +2473,3 @@ void applyEverything({ rerunScripts: true });
     kill();
   }
 })();
-

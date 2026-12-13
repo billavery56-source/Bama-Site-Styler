@@ -55,8 +55,8 @@
         </div>
 
         <div class="sidebar-actions two-col">
-          <button id="saveLayoutBtn" class="btn btn-amber">Save Layout</button>
-          <button id="saveSiteBtn" class="btn btn-blue">Save This Site</button>
+          <button id="saveLayoutBtn" class="btn btn-amber" title="Save the default BSS layout/template inside Chrome. This becomes the starting layout for new sites.">Save Default Layout</button>
+          <button id="saveSiteBtn" class="btn btn-blue" title="Save CSS, settings, scripts, notes, and linked URLs for the current hostname inside Chrome.">Save Current Site</button>
           <button id="applyBtn" class="btn btn-blue">Apply</button>
           <button id="clearBtn" class="btn btn-red">Clear Site</button>
         </div>
@@ -77,22 +77,23 @@
         </div>
 
         <div class="backup-panel">
-          <div class="backup-panel-title">Backups</div>
+          <div class="backup-panel-title">Full BSS Backups</div>
 
           <div class="backup-folder-help">
-            Automatic backups live outside Chrome. Recommended folder:
+            Full backups contain <strong>all styled sites, the default layout, and the icon library</strong>.
+            They are saved outside Chrome. Recommended folder:
             <code>D:\Bama Site Styler Backups</code>
           </div>
 
           <div id="backupFolderStatus" class="backup-folder-status">
-            Automatic backup: Not configured
+            Full backup folder: Not configured
           </div>
 
           <div class="sidebar-actions single">
-            <button id="chooseBackupFolderBtn" class="btn btn-amber">Choose Backup Folder</button>
-            <button id="backupNowBtn" class="btn btn-blue">Backup Now</button>
-            <button id="exportBackupBtn" class="btn btn-blue">Export Backup As...</button>
-            <button id="importBackupBtn" class="btn btn-amber">Restore / Import Backup</button>
+            <button id="chooseBackupFolderBtn" class="btn btn-amber">Choose Full Backup Folder</button>
+            <button id="backupNowBtn" class="btn btn-blue" title="Create a full backup containing every styled site, the default layout, and the icon library.">Back Up Everything Now</button>
+            <button id="exportBackupBtn" class="btn btn-blue">Export Full Backup As...</button>
+            <button id="importBackupBtn" class="btn btn-amber">Restore Full Backup...</button>
           </div>
 
           <input
@@ -164,19 +165,20 @@
           </div>
 
           <div class="field-block">
-            <label for="urlInput">Linked URL</label>
+            <label for="urlInput">Current Page URL</label>
             <input id="urlInput" type="text" readonly />
+            <div class="field-help">Shows the browser tab this editor is attached to. This field is informational.</div>
           </div>
         </div>
 
         <div class="field-block">
-          <label for="urlMatchesInput">Extra Linked URLs / Hostnames</label>
+          <label for="urlMatchesInput">Shared Style URLs / Hostnames</label>
           <textarea
             id="urlMatchesInput"
             rows="5"
             placeholder="earlyaccess.partstree.com&#10;amazon.co.uk&#10;amazon.it&#10;example.com/special-page"
           ></textarea>
-          <div class="field-help">One per line. Use this to share this site's CSS with extra domains, subdomains, or URL paths.</div>
+          <div class="field-help">One per line. These sites inherit this site's CSS and settings. A linked match takes priority over a separate saved style for that linked hostname.</div>
         </div>
 
         <div class="field-block">
@@ -315,7 +317,7 @@
         <button id="closeIconLibraryBtn" class="modal-close">✕</button>
       </div>
 
-      <div class="modal-body">
+      <div class="modal-body icon-library-body">
         <div class="icon-library-toolbar">
           <button id="addIconBtn" class="btn btn-amber">
             Add Icon(s)

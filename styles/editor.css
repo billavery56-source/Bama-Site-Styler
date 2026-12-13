@@ -841,23 +841,39 @@ body {
 
 .icon-library-modal-card {
   width: min(1120px, calc(100vw - 48px));
+  height: min(86vh, 900px);
   max-height: min(86vh, 900px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#iconLibraryModal .modal-head {
+  flex: 0 0 auto;
 }
 
 .icon-library-body {
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  min-height: 220px;
+  flex: 1 1 auto;
+  gap: 0;
+  min-height: 0;
   overflow: hidden;
+  padding: 0 !important;
 }
 
 .icon-library-toolbar {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 14px;
   flex-wrap: wrap;
+  padding: 16px 18px;
+  border-bottom: 1px solid rgba(255, 190, 85, 0.20);
+  background: #180000;
+  position: relative;
+  z-index: 5;
 }
 
 .icon-library-help {
@@ -872,18 +888,23 @@ body {
 }
 
 .icon-library-grid {
+  flex: 1 1 auto;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  align-content: start;
   gap: 14px;
   min-height: 0;
-  overflow: auto;
-  padding: 2px 4px 6px 2px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px 18px 18px;
+  scrollbar-gutter: stable;
 }
 
 .icon-library-empty {
+  flex: 1 1 auto;
   display: grid;
   place-items: center;
-  min-height: 220px;
+  min-height: 0;
   padding: 28px;
   border: 1px dashed rgba(255, 190, 85, 0.35);
   border-radius: 16px;

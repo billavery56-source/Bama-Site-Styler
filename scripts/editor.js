@@ -1,16 +1,16 @@
 const SITE_STORAGE_KEY = "siteStylesByHost";
 const GLOBAL_LAYOUT_KEY = "bssGlobalLayout";
 const ICON_LIBRARY_KEY = "bamaIconLibrary";
-const BACKUP_FILE_PREFIX = "bama-site-styler-backup";
+const BACKUP_FILE_PREFIX = "BSS - Full Backup";
 const BACKUP_DB_NAME = "bamaSiteStylerBackupDb";
 const BACKUP_DB_VERSION = 1;
 const BACKUP_DB_STORE = "handles";
 const BACKUP_DIR_KEY = "backupDirectory";
-const AUTO_BACKUP_LATEST_FILE = `${BACKUP_FILE_PREFIX}-latest.json`;
-const AUTO_BACKUP_PREVIOUS_FILE = `${BACKUP_FILE_PREFIX}-previous.json`;
-const AUTO_BACKUP_HOURLY_PREFIX = `${BACKUP_FILE_PREFIX}-hourly-`;
-const AUTO_BACKUP_DAILY_PREFIX = `${BACKUP_FILE_PREFIX}-daily-`;
-const AUTO_BACKUP_MANUAL_PREFIX = `${BACKUP_FILE_PREFIX}-manual-`;
+const AUTO_BACKUP_LATEST_FILE = `${BACKUP_FILE_PREFIX} - Latest.json`;
+const AUTO_BACKUP_PREVIOUS_FILE = `${BACKUP_FILE_PREFIX} - Previous.json`;
+const AUTO_BACKUP_HOURLY_PREFIX = `${BACKUP_FILE_PREFIX} - Hourly - `;
+const AUTO_BACKUP_DAILY_PREFIX = `${BACKUP_FILE_PREFIX} - Daily - `;
+const AUTO_BACKUP_MANUAL_PREFIX = `${BACKUP_FILE_PREFIX} - Manual - `;
 const AUTO_BACKUP_MAX_HOURLY = 48;
 const AUTO_BACKUP_MAX_DAILY = 14;
 const AUTO_BACKUP_MAX_MANUAL = 20;
@@ -295,19 +295,19 @@ function setStatus(message) {
 
 function markLayoutDirty() {
   dirtyLayout = true;
-  if (!isAutoApplying) setStatus("Layout changed. Click Save Layout.");
+  if (!isAutoApplying) setStatus("Default layout changed. Click Save Default Layout.");
 }
 
 function updateSaveSiteButtonState() {
   if (!els.saveSiteBtn) return;
   els.saveSiteBtn.classList.toggle("unsaved", dirtySite);
-  els.saveSiteBtn.textContent = dirtySite ? "Save This Site *" : "Save This Site";
+  els.saveSiteBtn.textContent = dirtySite ? "Save Current Site *" : "Save Current Site";
 }
 
 function markSiteDirty() {
   dirtySite = true;
   updateSaveSiteButtonState();
-  if (!isAutoApplying) setStatus("Site changed. Click Save This Site.");
+  if (!isAutoApplying) setStatus("Site changed. Click Save Current Site.");
 }
 
 function clearDirtyFlagsAfterLoad() {
@@ -332,13 +332,112 @@ function safeHostname(url) {
   }
 }
 
+/*________________________________________________________________________________________________________________________________________*/
+
+function normalizeSharedHost(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^www\./, "")
+    .replace(/\.+$/, "");
+}
+
+/*________________________________________________________________________________________________________________________________________*/
+
+function getSharedStyleMatchScore(ruleText, pageUrlText) {
+  let rule = String(ruleText || "")
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")
+    .trim();
+
+  if (!rule || rule.startsWith("#") || rule.startsWith("//")) return -1;
+
+  let pageUrl = null;
+  try {
+    pageUrl = new URL(pageUrlText);
+  } catch {
+    return -1;
+  }
+
+  const pageHost = normalizeSharedHost(pageUrl.hostname);
+  const pagePath = `${pageUrl.pathname || "/"}${pageUrl.search || ""}`;
+
+  if (rule.startsWith("*.")) {
+    const withoutWildcard = rule.slice(2);
+    const slash = withoutWildcard.indexOf("/");
+    const rawHost = slash === -1 ? withoutWildcard : withoutWildcard.slice(0, slash);
+    const wantedPath = slash === -1 ? "" : withoutWildcard.slice(slash);
+    const wantedHost = normalizeSharedHost(rawHost);
+
+    if (!wantedHost) return -1;
+
+    const hostMatches = pageHost === wantedHost || pageHost.endsWith(`.${wantedHost}`);
+    if (!hostMatches) return -1;
+    if (wantedPath && !pagePath.startsWith(wantedPath)) return -1;
+
+    return wantedPath ? 7000 + wantedPath.length : 3000 + wantedHost.length;
+  }
+
+  let parsed = null;
+  try {
+    parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(rule) ? rule : `https://${rule}`);
+  } catch {
+    return -1;
+  }
+
+  const wantedHost = normalizeSharedHost(parsed.hostname);
+  if (!wantedHost || pageHost !== wantedHost) return -1;
+
+  const wantedPath = parsed.pathname || "/";
+  const hasExplicitPath = wantedPath !== "/" || !!parsed.search;
+
+  if (hasExplicitPath) {
+    const wanted = `${wantedPath}${parsed.search || ""}`;
+    if (!pagePath.startsWith(wanted)) return -1;
+    return 10000 + wanted.length;
+  }
+
+  return 5000 + wantedHost.length;
+}
+
+/*________________________________________________________________________________________________________________________________________*/
+
+function getCurrentSharedStyleRules() {
+  const raw = els.urlMatchesInput?.value ?? siteData.urlMatches ?? "";
+  const values = Array.isArray(raw) ? raw : String(raw || "").split(/\r?\n/);
+
+  return values
+    .map(value => String(value || "").trim())
+    .filter(Boolean);
+}
+
+/*________________________________________________________________________________________________________________________________________*/
+
+function isSharedStyleTabMatch(tab) {
+  if (!isTabUsable(tab)) return false;
+
+  return getCurrentSharedStyleRules().some(rule =>
+    getSharedStyleMatchScore(rule, tab.url) >= 0
+  );
+}
+
+/*________________________________________________________________________________________________________________________________________*/
+
+function isCurrentSiteTabMatch(tab) {
+  if (!isTabUsable(tab)) return false;
+
+  const tabHost = normalizeSharedHost(safeHostname(tab.url));
+  const sourceHost = normalizeSharedHost(currentHost);
+
+  return tabHost === sourceHost || isSharedStyleTabMatch(tab);
+}
+
 function isTabUsable(tab) {
   return !!(tab && tab.id && tab.url && !String(tab.url).startsWith("chrome://") && !String(tab.url).startsWith("chrome-extension://"));
 }
 
 function isHostMatch(tab, host) {
   if (!tab || !host) return false;
-  return safeHostname(tab.url) === host;
+  return normalizeSharedHost(safeHostname(tab.url)) === normalizeSharedHost(host);
 }
 
 function updateLinkedUrlField(tab) {
@@ -366,13 +465,7 @@ async function getActiveTab() {
 
 async function findBestCurrentTab(host) {
   const tabs = await chrome.tabs.query({});
-  return tabs.find(tab => {
-    try {
-      return new URL(tab.url).hostname === host;
-    } catch {
-      return false;
-    }
-  }) || null;
+  return tabs.find(tab => isCurrentSiteTabMatch(tab)) || null;
 }
 
 async function refreshLinkedTabContext(preferActive = true) {
@@ -380,14 +473,14 @@ async function refreshLinkedTabContext(preferActive = true) {
 
   if (linkedTabId) {
     const existing = await getTabById(linkedTabId);
-    if (isTabUsable(existing) && isHostMatch(existing, currentHost)) {
+    if (isCurrentSiteTabMatch(existing)) {
       chosen = existing;
     }
   }
 
   if (!chosen && preferActive) {
     const active = await getActiveTab();
-    if (isTabUsable(active) && isHostMatch(active, currentHost)) {
+    if (isCurrentSiteTabMatch(active)) {
       chosen = active;
     }
   }
@@ -401,11 +494,8 @@ async function refreshLinkedTabContext(preferActive = true) {
 
   if (!chosen && preferActive) {
     const active = await getActiveTab();
-    if (isTabUsable(active)) {
-      const activeHost = safeHostname(active.url);
-      if (activeHost && activeHost === currentHost) {
-        chosen = active;
-      }
+    if (isCurrentSiteTabMatch(active)) {
+      chosen = active;
     }
   }
 
@@ -5490,11 +5580,19 @@ function backupDateStamp(date = new Date()) {
 }
 
 function backupHourStamp(date = new Date()) {
-  return `${backupDateStamp(date)}-${String(date.getHours()).padStart(2, "0")}`;
+  const hour24 = date.getHours();
+  const hour12 = hour24 % 12 || 12;
+  const amPm = hour24 >= 12 ? "PM" : "AM";
+  return `${backupDateStamp(date)} - ${String(hour12).padStart(2, "0")} ${amPm}`;
 }
 
 function backupFullStamp(date = new Date()) {
-  return `${backupHourStamp(date)}-${String(date.getMinutes()).padStart(2, "0")}-${String(date.getSeconds()).padStart(2, "0")}`;
+  const hour24 = date.getHours();
+  const hour12 = hour24 % 12 || 12;
+  const amPm = hour24 >= 12 ? "PM" : "AM";
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  const seconds = String(date.getSeconds()).padStart(2, "0");
+  return `${backupDateStamp(date)} - ${String(hour12).padStart(2, "0")}-${minutes}-${seconds} ${amPm}`;
 }
 
 async function readBackupFolderText(filename) {
@@ -5568,7 +5666,7 @@ function renderBackupFolderStatus() {
   els.backupFolderStatus.classList.toggle("needs-attention", backupPermissionState !== "granted");
 
   if (!backupDirectoryHandle) {
-    els.backupFolderStatus.textContent = "Automatic backup: Not configured";
+    els.backupFolderStatus.textContent = "Full backup folder: Not configured";
     if (els.chooseBackupFolderBtn) els.chooseBackupFolderBtn.textContent = "Choose Backup Folder";
     return;
   }
@@ -5576,7 +5674,7 @@ function renderBackupFolderStatus() {
   if (els.chooseBackupFolderBtn) els.chooseBackupFolderBtn.textContent = "Change Backup Folder";
 
   if (backupPermissionState !== "granted") {
-    els.backupFolderStatus.textContent = `Automatic backup: ${backupDirectoryHandle.name} - needs access`;
+    els.backupFolderStatus.textContent = `Full backup folder: ${backupDirectoryHandle.name} - needs access`;
     return;
   }
 
@@ -5584,7 +5682,7 @@ function renderBackupFolderStatus() {
     ? ` - Last: ${new Date(lastExternalBackupAt).toLocaleString()}`
     : " - Ready";
 
-  els.backupFolderStatus.textContent = `Automatic backup: ${backupDirectoryHandle.name}${lastText}`;
+  els.backupFolderStatus.textContent = `Full backup folder: ${backupDirectoryHandle.name}${lastText}`;
 }
 
 async function refreshBackupFolderStatus() {
@@ -5675,7 +5773,7 @@ async function writeAutomaticBackup(reason = "save", options = {}) {
 
 async function chooseBackupFolder() {
   if (typeof window.showDirectoryPicker !== "function") {
-    setStatus("Chrome cannot choose an automatic backup folder here. Use Export Backup As...");
+    setStatus("Chrome cannot choose the full-backup folder here. Use Export Full Backup As...");
     return;
   }
 
@@ -5714,7 +5812,7 @@ async function chooseBackupFolder() {
 
 async function backupNow() {
   if (!backupDirectoryHandle) {
-    setStatus("Choose a backup folder first.");
+    setStatus("Choose the full-backup folder first.");
     return;
   }
 
@@ -5726,7 +5824,7 @@ async function backupNow() {
   }
 
   const result = await writeAutomaticBackup("manual-backup", { forceManualSnapshot: true });
-  setStatus(result.ok ? "Backup created on your external drive." : "Backup failed.");
+  setStatus(result.ok ? "Full BSS backup created." : "Full BSS backup failed.");
 }
 
 async function initializeExternalBackup() {
@@ -5736,30 +5834,24 @@ async function initializeExternalBackup() {
 
 async function runPostSaveBackup(savedMessage, reason) {
   if (!backupDirectoryHandle) {
-    setStatus(`${savedMessage} Automatic backup is not configured yet.`);
+    setStatus(`${savedMessage} Full external backup is not configured yet.`);
     return;
   }
 
   const allowed = await ensureBackupPermission(false);
   if (!allowed) {
-    setStatus(`${savedMessage} Backup folder needs access.`);
+    setStatus(`${savedMessage} Full-backup folder needs access.`);
     renderBackupFolderStatus();
     return;
   }
 
   const result = await writeAutomaticBackup(reason);
-  setStatus(result.ok ? `${savedMessage} Backup updated.` : `${savedMessage} Automatic backup failed.`);
+  setStatus(result.ok ? `${savedMessage} Full backup updated.` : `${savedMessage} Full external backup failed.`);
 }
 
 function getBackupFileName() {
   const now = new Date();
-  const stamp = [
-    now.getFullYear(),
-    String(now.getMonth() + 1).padStart(2, "0"),
-    String(now.getDate()).padStart(2, "0")
-  ].join("-");
-
-  return `${BACKUP_FILE_PREFIX}-${stamp}.json`;
+  return `${BACKUP_FILE_PREFIX} - ${backupFullStamp(now)}.json`;
 }
 
 function deepClone(value) {
@@ -6058,7 +6150,7 @@ async function saveLayoutData(showStatus = true) {
   const record = collectGlobalLayoutRecord();
   await chrome.storage.local.set({ [GLOBAL_LAYOUT_KEY]: record });
   dirtyLayout = false;
-  if (showStatus) setStatus("Layout + standard section code saved for all new sites.");
+  if (showStatus) setStatus("Default layout/template saved inside Chrome for new sites.");
 }
 
 async function saveSiteData(showStatus = true) {
@@ -6072,7 +6164,7 @@ async function saveSiteData(showStatus = true) {
   dirtySite = false;
   updateSaveSiteButtonState();
 
-  if (showStatus) setStatus("This site saved.");
+  if (showStatus) setStatus(`Saved ${currentHost} inside Chrome.`);
 }
 
 async function clearSiteData() {
@@ -6283,7 +6375,7 @@ function closeManageSections() {
    ----------------------------------------------------------------------------------------------------
    Converts every CSS rule selector in every CSS section to the harmless generic type selector
    "selector", while preserving declarations, comments, formatting, and rule-list at-rules such as
-   @media and @supports. It also clears Site Script and Text Match Rules so Save Layout creates a
+   @media and @supports. It also clears Site Script and Text Match Rules so Save Default Layout creates a
    genuinely fresh template for new sites.
    ==================================================================================================== */
 
@@ -6522,7 +6614,7 @@ function prepareCleanLayout() {
     "• clearing Site Script\\n" +
     "• clearing Text Match Rules\\n" +
     "• turning Site Script OFF\\n\\n" +
-    "It will NOT click Save Layout for you. You can inspect everything first."
+    "It will NOT click Save Default Layout for you. You can inspect everything first."
   );
 
   if (!ok) return;
@@ -6554,7 +6646,7 @@ function prepareCleanLayout() {
   scheduleAutoApply();
   scheduleLivePreview();
 
-  setStatus('Clean layout prepared. Inspect it, then click "Save Layout" when ready.');
+  setStatus('Clean layout prepared. Inspect it, then click "Save Default Layout" when ready.');
   closeManageSections();
 }
 
@@ -6610,13 +6702,13 @@ function bindEvents() {
   els.saveLayoutBtn.addEventListener("click", async () => {
     if (backupDirectoryHandle) await ensureBackupPermission(true);
     await saveLayoutData(false);
-    await runPostSaveBackup("Layout saved.", "save-layout");
+    await runPostSaveBackup("Default layout/template saved inside Chrome.", "save-layout");
   });
 
   els.saveSiteBtn.addEventListener("click", async () => {
     if (backupDirectoryHandle) await ensureBackupPermission(true);
     await saveSiteData(false);
-    await runPostSaveBackup("This site saved.", "save-site");
+    await runPostSaveBackup(`Saved ${currentHost} inside Chrome.`, "save-site");
   });
 
   els.applyBtn.addEventListener("click", async () => {
@@ -6721,6 +6813,10 @@ function bindEvents() {
     siteData.urlMatches = els.urlMatchesInput.value;
     markSiteDirty();
     scheduleAutoApply();
+  });
+
+  els.urlMatchesInput?.addEventListener("change", () => {
+    void refreshLinkedTabContext(true);
   });
 
   els.siteSummary.addEventListener("input", () => {

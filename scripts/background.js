@@ -1067,6 +1067,26 @@ ${userSource}
   //# sourceURL=bama-site-styler-${bssNormalizeRuntimeKey(runtimeKey)}.user.js`;
 }
 
+/*________________________________________________________________________________________________________________________________________*/
+/* mark: TRANSIENT USER SCRIPT FRAME ERRORS */
+
+function bssIsTransientFrameGoneError(error) {
+  const message = String(error?.message || error || "").toLowerCase();
+
+  return (
+    /frame with id \d+ was removed/.test(message) ||
+    /no frame with id \d+/.test(message) ||
+    message.includes("frame was removed") ||
+    message.includes("the frame was removed") ||
+    message.includes("tab was closed") ||
+    message.includes("no tab with id")
+  );
+}
+
+
+/*________________________________________________________________________________________________________________________________________*/
+/* mark: EXECUTE USER SCRIPT FOR SENDER */
+
 async function bssExecuteUserScriptForSender(sender, payload) {
   const tabId = sender?.tab?.id;
   if (!tabId) {
@@ -1126,6 +1146,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true });
     } catch (error) {
       const messageText = String(error?.message || error || "Site Script execution failed.");
+
+      // Normal navigation can destroy the sender frame after its message is
+      // received but before chrome.userScripts.execute() runs. The replacement
+      // document gets its own content-script pass, so this is not a real BSS
+      // failure and should not be recorded on chrome://extensions/errors.
+      if (bssIsTransientFrameGoneError(error)) {
+        sendResponse({
+          ok: true,
+          ignored: true,
+          reason: "frame-gone"
+        });
+        return;
+      }
+
       const disabled =
         error?.code === "BSS_USER_SCRIPTS_DISABLED" ||
         /allow user scripts|userScripts|user scripts/i.test(messageText);
